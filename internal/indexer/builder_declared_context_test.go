@@ -115,12 +115,15 @@ func TestDirectWithdrawalAvoidsDeclaredCloneClique(t *testing.T) {
 		t.Setenv("GORTEX_SHADOW_MAX_FILES", maxFiles)
 		id, report, err := b.Build(t.Context(), BuildRequest{Identity: fastPathGenerationIdentity(name), Base: s, Target: target, RootPath: root, RepoPrefix: builderRepoPrefix, WorkspaceID: builderRepoPrefix, ProjectID: builderRepoPrefix, Changes: []LayerPathChange{{Path: "hub.go", Kind: LayerPathModified}}})
 		require.NoError(t, err)
+		handle := s.AtGeneration(id)
+		require.Equal(t, handle.NodeCount(), report.NodeCount)
+		require.Equal(t, handle.EdgeCount(), report.EdgeCount)
 		return builderComposed(t, s, id), report
 	}
 	shadow, ref := build("shadow", "10000")
 	require.True(t, ref.ContextHeldInMemory)
 	const clique = size * (size - 1)
-	require.GreaterOrEqual(t, ref.ContextWithdrawnEdges, clique)
+	require.Greater(t, ref.ContextWithdrawnEdges, clique, "the leaves also contribute calls to Helper")
 	require.Len(t, ref.ContextPaths, size)
 	var written int
 	restore := s.SetBatchWriteHookForTest(func(_, edges int) error { written += edges; return nil })
@@ -129,9 +132,11 @@ func TestDirectWithdrawalAvoidsDeclaredCloneClique(t *testing.T) {
 	require.False(t, got.ContextHeldInMemory)
 	require.Positive(t, written)
 	require.Less(t, written, clique, "declared-only pairs must never reach the writer")
+	require.Equal(t, int64(written), got.Work.Store.BulkEdgeRows)
 	require.Equal(t, ref.ContextPaths, got.ContextPaths)
 	require.Equal(t, ref.PassEdgeCount, got.PassEdgeCount)
 	require.Equal(t, ref.ContextWithdrawnEdges, got.ContextWithdrawnEdges)
+	require.Equal(t, got.PassEdgeCount, got.EdgeCount+got.ContextWithdrawnEdges)
 	builderAssertReadersAgree(t, direct, shadow)
 }
 

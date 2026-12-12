@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -40,19 +41,28 @@ func (s *batchWarmupGateStore) CheckpointWAL() error {
 
 func TestAtomicBatchACKDuringWatcherlessWarmup(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		mode   config.EditAckMode
-		refuse bool
+		name            string
+		mode            config.EditAckMode
+		refuse          bool
+		exclude         bool
+		failAfterAttach bool
 	}{
-		{"local", config.EditAckLocal, false},
-		{"full", config.EditAckFull, false},
-		{"admission_refused", config.EditAckFull, true},
+		{name: "local", mode: config.EditAckLocal},
+		{name: "full", mode: config.EditAckFull},
+		{name: "admission_refused", mode: config.EditAckFull, refuse: true},
+		{name: "excluded", mode: config.EditAckFull, exclude: true},
+		{name: "failed_after_attach", mode: config.EditAckLocal, failAfterAttach: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(batchTransactionDirEnv, filepath.Join(t.TempDir(), "transactions"))
 			root := setupMiniRepo(t, "fixture")
-			a := writeAtomicBatchFixture(t, root, "frontier_a.go", "package main\nfunc BeforeA() {}\n")
-			b := writeAtomicBatchFixture(t, root, "frontier_b.go", "package main\nfunc BeforeB() {}\n")
+			fileDir := root
+			if tc.exclude {
+				fileDir = filepath.Join(root, "dist")
+				require.NoError(t, os.Mkdir(fileDir, 0o700))
+			}
+			a := writeAtomicBatchFixture(t, fileDir, "frontier_a.go", "package main\nfunc BeforeA() {}\n")
+			b := writeAtomicBatchFixture(t, fileDir, "frontier_b.go", "package main\nfunc BeforeB() {}\n")
 			gc := &config.GlobalConfig{Repos: []config.RepoEntry{{Path: root, Name: "fixture"}}}
 			gc.SetConfigPath(filepath.Join(t.TempDir(), "config.yaml"))
 			require.NoError(t, gc.Save())
@@ -61,7 +71,11 @@ func TestAtomicBatchACKDuringWatcherlessWarmup(t *testing.T) {
 			release := make(chan struct{})
 			openGate := sync.OnceFunc(func() { close(release) })
 			store := &batchWarmupGateStore{Store: graph.New(), entered: make(chan struct{}), release: release}
-			mi := indexer.NewMultiIndexer(store, testRegistry(), search.NewNull(), cm, zap.NewNop())
+			registry := testRegistry()
+			if tc.failAfterAttach {
+				registry.Register(batchFailingExtractor{languages.NewGoExtractor()})
+			}
+			mi := indexer.NewMultiIndexer(store, registry, search.NewNull(), cm, zap.NewNop())
 			t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
 			registerMCPFixtureRepos(t, mi, cm)
 			s := NewServer(query.NewEngine(store), store, mi.GetIndexer("fixture"), nil, zap.NewNop(), nil, MultiRepoOptions{ConfigManager: cm, MultiIndexer: mi})
@@ -86,11 +100,15 @@ func TestAtomicBatchACKDuringWatcherlessWarmup(t *testing.T) {
 			}
 
 			id := "warmup-" + tc.name
+			after := "AfterA"
+			if tc.failAfterAttach {
+				after = "BrokenAfter"
+			}
 			call := facadeFrameCaller(t, s, t.Context())
 			result := call(1, "edit", map[string]any{
 				"operation": "batch", "options": map[string]any{"transaction_id": id},
 				"changes": []any{
-					map[string]any{"op": "edit_file", "path": a, "old_string": "BeforeA", "new_string": "AfterA"},
+					map[string]any{"op": "edit_file", "path": a, "old_string": "BeforeA", "new_string": after},
 					map[string]any{"op": "edit_file", "path": b, "old_string": "BeforeB", "new_string": "AfterB"},
 				},
 			})
@@ -98,7 +116,7 @@ func TestAtomicBatchACKDuringWatcherlessWarmup(t *testing.T) {
 			ack := unmarshalResult(t, result)
 			require.Equal(t, id, ack["transaction_id"])
 			require.Equal(t, "committed", ack["disk_status"])
-			require.Contains(t, readAtomicBatchFixture(t, a), "func AfterA()")
+			require.Contains(t, readAtomicBatchFixture(t, a), "func "+after+"()")
 			require.Contains(t, readAtomicBatchFixture(t, b), "func AfterB()")
 			status, err := s.batchTransactionStatus(t.Context(), id)
 			require.NoError(t, err)
@@ -107,6 +125,15 @@ func TestAtomicBatchACKDuringWatcherlessWarmup(t *testing.T) {
 				require.Equal(t, "failed", status.GraphStatus)
 				for _, file := range status.Results {
 					require.Contains(t, file.ReindexError, "admission refused")
+				}
+				return
+			}
+			if tc.exclude {
+				require.Equal(t, "failed", ack["graph_status"])
+				require.False(t, waited.Load(), "excluded files never wait on the repository lane")
+				for _, member := range status.Results {
+					require.Contains(t, member.ReindexError, "path_not_tracked")
+					require.Empty(t, member.ReindexReceipt)
 				}
 				return
 			}
@@ -119,11 +146,29 @@ func TestAtomicBatchACKDuringWatcherlessWarmup(t *testing.T) {
 			require.Nil(t, store.GetNode("fixture/frontier_a.go::AfterA"))
 			require.Nil(t, store.GetNode("fixture/frontier_b.go::AfterB"))
 
-			// The watcher starts idle: it has no tier for already-admitted work.
+			// As at daemon startup, initial relation readiness precedes
+			// watcher attachment. The idle watcher has no tier for this batch.
+			mi.CompleteStartupRelations()
 			s.SetWatcher(&watchedTierFixture{})
 			label := s.freshnessFor(t.Context(), "relations", nil, []string{a})
 			require.Equal(t, "pending", label.state)
 			require.Equal(t, []string{"fixture/frontier_a.go"}, label.files)
+			if tc.failAfterAttach {
+				// An unrelated read that started during publication may keep
+				// its pending observation, but must never inherit the failure.
+				readCtx := s.captureToolFreshness(t.Context())
+				snapshot := readCtx.Value(toolFreshnessSnapshotKey{}).(toolFreshnessSnapshot)
+				openGate()
+				require.Eventually(t, func() bool {
+					receipt, found, err := readBatchManifest(id)
+					return err == nil && found && receipt.GraphStatus == "failed" && !slices.ContainsFunc(receipt.Results, func(member batchEditResult) bool {
+						return member.ReindexPending
+					})
+				}, 2*time.Second, 5*time.Millisecond)
+				require.Empty(t, s.freshnessFor(t.Context(), "relations", nil, []string{a}).state)
+				require.Equal(t, "pending", s.freshnessFor(readCtx, "relations", nil, []string{a}, snapshot.receipts).state)
+				return
+			}
 			openGate()
 			require.Eventually(t, func() bool {
 				// Prove the journal settles without a status call re-admitting work.
@@ -220,7 +265,7 @@ func (e batchFailingExtractor) Extract(path string, src []byte) (*parser.Extract
 }
 
 func TestAtomicBatchWatcherlessPartialFailureAndRepair(t *testing.T) {
-	for _, repair := range []string{"edit", "delete", "explicit_reindex"} {
+	for _, repair := range []string{"edit", "delete", "explicit_reindex", "watcher_attaches"} {
 		t.Run(repair, func(t *testing.T) { testAtomicBatchWatcherlessRepair(t, repair) })
 	}
 }
@@ -260,6 +305,10 @@ func testAtomicBatchWatcherlessRepair(t *testing.T, repair string) {
 	require.Equal(t, "failed", s.freshnessFor(t.Context(), "relations", nil, []string{bad}).state)
 
 	switch repair {
+	case "watcher_attaches":
+		// The failed batch can still read its terminal result, but other
+		// reads use watcher tiers and no longer carry the old failure.
+		s.SetWatcher(&watchedTierFixture{})
 	case "edit":
 		second, err := s.runBatchTransaction(t.Context(), []batchEditItem{
 			atomicFileEdit(bad, "func BrokenAfter()", "func RepairedAfter()"),

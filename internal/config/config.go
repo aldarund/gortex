@@ -578,6 +578,12 @@ type ViewsConfig struct {
 	// MaxBytesPerGraph caps the total recorded payload size, in bytes, of
 	// one graph's ref-view generations. Zero takes the shipped budget.
 	MaxBytesPerGraph int64 `mapstructure:"max_bytes_per_graph" yaml:"max_bytes_per_graph,omitempty"`
+	// SupersededChainRetention is how many replaced dedicated base chains per
+	// graph survive the retirement sweep, so a revert re-adopts a chain
+	// instead of rebuilding it. Zero takes the shipped window (2); a negative
+	// value keeps none, which lets the store shrink as fast as the payload
+	// can be retired.
+	SupersededChainRetention int `mapstructure:"superseded_chain_retention" yaml:"superseded_chain_retention,omitempty"`
 	// LazyWorktreeActivation keeps a linked worktree discovered while the
 	// daemon is running dormant until a session or query selects it, the same
 	// way the startup inventory is always deferred. Off by default: a `git
@@ -2099,6 +2105,19 @@ func workingDirConfigFile() string {
 		return ""
 	}
 	return abs
+}
+
+// OperatorToolPolicy returns the machine-level MCP tool policy: the defaults,
+// the mcp.tools block of the user's global config.yaml, and the
+// GORTEX_MCP_TOOLS_* environment. It reads no .gortex.yaml. The stdio proxy
+// uses it to answer tools/list before the daemon connects; once connected,
+// the daemon's own answer, which also honours a platform .gortex.yaml and its
+// --tools flag, replaces it.
+func OperatorToolPolicy() MCPToolsConfig {
+	t := Default().MCP.Tools
+	layerGlobalToolPolicy(&t, func(string) bool { return false })
+	applyToolPolicyEnv(&t)
+	return t
 }
 
 // layerGlobalToolPolicy puts the mcp.tools block of the user's global

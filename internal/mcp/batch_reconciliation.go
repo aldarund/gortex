@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/pathkey"
 )
 
 // admitBatchReconciliation hands the complete unscheduled frontier to owned
@@ -32,34 +33,32 @@ func (s *Server) admitBatchReconciliation(ctx context.Context, paths []string, o
 		prefix string
 		root   string // nonempty only for a standalone Indexer
 	}
+	type member struct {
+		receipt    *mutationReceipt
+		retirement *sourceProjectionRetirement
+	}
 	type frontier struct {
 		paths   []string
-		results []chan indexer.MutationResult
+		members []member
 	}
 	groups := make(map[owner]*frontier)
-	standaloneRoot := ""
-	if s.indexer != nil {
-		standaloneRoot = s.indexer.RootPath()
-	}
 	for _, path := range paths {
 		var target owner
-		var covered bool
+		idx := s.indexer
 		if mi := s.multiIndexer; mi != nil {
-			target.prefix = mi.RepoForFile(path)
-			covered = target.prefix != ""
-			if !covered {
-				// RepoForFile also returns the empty prefix for an unnamed repo.
-				if idx := mi.GetIndexer(""); idx != nil {
-					_, covered = relativeWithinRoot(idx.RootPath(), path)
-				}
+			idx, target.prefix = mi.IndexerForFile(path)
+			if idx == nil && target.prefix == "" {
+				// An unnamed repository also has the empty prefix.
+				idx = mi.GetIndexer("")
 			}
+		} else if idx != nil {
+			target.root = idx.RootPath()
 		}
-		if !covered && standaloneRoot != "" {
-			_, covered = relativeWithinRoot(standaloneRoot, path)
-			target.root = standaloneRoot
-		}
-		if !covered {
-			outcomes[path] = mutationReindexOutcome{Err: fmt.Errorf("batch graph admission refused: no indexer owns %s", path)}
+		if !idx.AdmitsSourcePath(path) {
+			if s.multiIndexer != nil {
+				s.requestOwningCheckoutRefresh(ctx, path)
+			}
+			outcomes[path] = mutationReindexOutcome{Err: fmt.Errorf("batch graph admission refused: %s: %s", committedReconcileNotTracked, path)}
 			continue
 		}
 		group := groups[target]
@@ -67,14 +66,15 @@ func (s *Server) admitBatchReconciliation(ctx context.Context, paths []string, o
 			group = &frontier{}
 			groups[target] = group
 		}
-		result := make(chan indexer.MutationResult, 1)
+		receipt := &mutationReceipt{
+			id: fmt.Sprintf("mutation-%d", mutationReceiptSequence.Add(1)), repo: target.prefix, path: path,
+			done: make(chan struct{}), batchPending: &mutationReceipt{path: path}, reconcilePathKey: pathkey.MutationKey(path),
+		}
+		s.mutationReceipts.Store(receipt.id, receipt)
+		s.pendingSourceFiles.canonicalReconciles.Store(receipt.reconcilePathKey, receipt)
 		group.paths = append(group.paths, path)
-		group.results = append(group.results, result)
-		// Repository reconciliation has no watcher generation. Do not compare
-		// its receipt with watcher generations or use it as watcher evidence.
-		ticket := &indexer.MutationTicket{Path: path, Done: result}
-		tracked := s.trackScopedMutationTicket(ticket, target.prefix, "", "", nil, s.canonicalProjectionRetirement(path))
-		outcomes[path] = tracked.outcome(true)
+		group.members = append(group.members, member{receipt: receipt, retirement: s.canonicalProjectionRetirement(path)})
+		outcomes[path] = receipt.outcome(true)
 	}
 	if len(groups) == 0 {
 		done()
@@ -104,13 +104,28 @@ func (s *Server) admitBatchReconciliation(ctx context.Context, paths []string, o
 					}
 				}
 			}
-			for i, done := range group.results {
+			for i := range group.members {
+				member := &group.members[i]
+				receipt := member.receipt
 				memberErr := err
 				if memberErr == nil {
-					memberErr = failures[group.paths[i]]
+					memberErr = failures[receipt.path]
 				}
-				done <- indexer.MutationResult{Reindexed: memberErr == nil, Err: memberErr}
-				close(done)
+				receipt.mu.Lock()
+				receipt.result = indexer.MutationResult{Reindexed: memberErr == nil, Err: memberErr}
+				receipt.completed = true
+				receipt.mu.Unlock()
+				s.pendingSourceFiles.canonicalReconciles.CompareAndDelete(receipt.reconcilePathKey, receipt)
+				s.scheduleMutationReceiptExpiry(receipt, mutationReceiptRetention)
+				close(receipt.done)
+				if memberErr != nil {
+					member.retirement = nil
+				}
+			}
+		}
+		for _, group := range groups {
+			for _, member := range group.members {
+				member.retirement.run()
 			}
 		}
 	}()
@@ -122,7 +137,7 @@ func (s *Server) batchReconciliationFailures(paths []string) []*mutationReceipt 
 	var failures []*mutationReceipt
 	s.mutationReceipts.Range(func(_, value any) bool {
 		receipt := value.(*mutationReceipt)
-		if receipt.checkoutScoped || receipt.generation != 0 || !slices.Contains(paths, receipt.path) {
+		if receipt.batchPending == nil || !slices.Contains(paths, receipt.path) {
 			return true
 		}
 		receipt.mu.RLock()

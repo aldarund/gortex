@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/query"
 )
 
@@ -167,6 +168,50 @@ func TestPhysicalBatchRestartMatrix(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestPhysicalBatchRecoveryKeepsLockThroughRollback(t *testing.T) {
+	f := newWorktreeBatchFixture(t)
+	defer freezePhysicalBatchRoute(t, f, "cold")()
+	changes := worktreeBatchChanges("New")
+	journal := interruptPhysicalBatch(t, f, changes, "replaced", 1)
+	fresh := restartPhysicalBatch(t, f)
+	path := journal.Files[0].Path
+	var expired bool
+	fresh.srv.batchDurabilityOverride = &batchDurabilityOps{physicalStep: func(step, _ string) {
+		if step != "rollback_authorized" {
+			return
+		}
+		// Fire the lease timer after authorization, before the first restore.
+		key := pathkey.MutationKey(path)
+		mutationPathLocks.Lock()
+		entry := mutationPathLocks.byPath[key]
+		mutationPathLocks.Unlock()
+		require.NotNil(t, entry)
+		entry.mu.Lock()
+		lease := entry.holder
+		entry.mu.Unlock()
+		require.NotNil(t, lease)
+		lease.forceRelease()
+		expired = true
+		wait, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_, release, err := acquireMutationPath(wait, path)
+		if release != nil {
+			release()
+		}
+		require.ErrorIs(t, err, errMutationLockBusy)
+	}}
+	edits, err := parseBatchEdits(changes)
+	require.NoError(t, err)
+	ctx, _ := physicalBatchSelection(t, fresh)
+	result, err := fresh.srv.runBatchTransaction(ctx, edits, physicalTestID)
+	require.NoError(t, err)
+	require.True(t, expired)
+	require.Equal(t, "rolled_back", result.DiskStatus)
+	requireWorktreeBatchFile(t, f.worktree, "caller.go", "package repo\n\nfunc CallerNew() { New() }\n", 0o640)
+	requireWorktreeBatchFile(t, f.worktree, "edit.go", primitiveWorktreeSource, 0o600)
+	requireNoPhysicalStages(t, f.worktree)
 }
 
 func TestPhysicalBatchInterruptedRollbackSyncsAllDirectories(t *testing.T) {

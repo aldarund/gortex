@@ -220,6 +220,15 @@ func (s *Server) preparePhysicalRollback(ctx context.Context, r batchTransaction
 }
 
 func (s *Server) rollbackPhysicalBatch(ctx context.Context, state *batchTransactionState, r batchTransactionReceipt, prefix int, message string) batchTransactionReceipt {
+	// Live rollback is already pinned by runBatchTransaction. Recovery
+	// reacquired the paths and must keep them through the last restore and sync.
+	if r.Recovered {
+		leaveDiskCommit, err := enterMutationDiskCommit(ctx)
+		if err != nil {
+			return state.physicalRetry(err)
+		}
+		defer leaveDiskCommit()
+	}
 	p := state.physical
 	if err := s.preparePhysicalRollback(ctx, r, p, prefix); err != nil {
 		return s.physicalRecoveryError(ctx, state, r, err)

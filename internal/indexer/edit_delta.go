@@ -16,6 +16,8 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/platform"
+	"github.com/zzet/gortex/internal/resolver"
 	"github.com/zzet/gortex/internal/runtimeactivity"
 	"github.com/zzet/gortex/internal/search"
 )
@@ -98,6 +100,10 @@ func (b *SparseGenerationBuilder) buildWorkingTreeLayer(ctx context.Context, req
 	var reenter func(context.Context, bool) (context.Context, error)
 	var leave func()
 	req.PrePublish = func(ctx context.Context, generation int64) error {
+		if watcher, _ := ctx.Value(treeMoveCommitKey{}).(*backgroundLaneYield); watcher != nil &&
+			req.captureControlAbsences != nil {
+			req.captureControlAbsences(ctx)
+		}
 		if req.prePublishBarrier != nil {
 			req.prePublishBarrier()
 		}
@@ -358,10 +364,10 @@ type EditDeltaReport struct {
 	// major page faults the process took meanwhile.
 	// PhaseFaults are the major page faults per delta phase (Phases).
 	PhaseFaults map[string]int64
-	// PhaseCPU is the process CPU (every goroutine's, RUSAGE_SELF) and
-	// PhaseReaderWait the store readers' gate and pool wait during each
-	// phase. A phase whose wall is close to PhaseCPU was working; one whose
-	// wall far exceeds both was waiting for the processor or on I/O.
+	// PhaseCPU is the process CPU (every goroutine's; empty when the platform
+	// reports none) and PhaseReaderWait the store readers' gate and pool wait
+	// during each phase. A phase whose wall is close to PhaseCPU was working;
+	// one whose wall far exceeds both was waiting for the processor or on I/O.
 	PhaseCPU        map[string]time.Duration
 	PhaseReaderWait map[string]time.Duration
 	// PhaseStoreWaits is each phase's store waits by kind (the writer pool,
@@ -487,6 +493,7 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 		return 0, BuildReport{}, fmt.Errorf("indexer: begin payload generation: %w", err)
 	}
 	report.GenerationID = generationID
+	attemptFrom(ctx).payload(req.Identity, generationID, adopted)
 	flight, leader, ready, err := b.Store.JoinPayloadBuildFlight(ctx, generationID, adopted)
 	if errors.Is(err, store_sqlite.ErrInterruptedWithdrawal) {
 		// A previous sparse fallback owned this identity. Re-enter the
@@ -531,16 +538,24 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 				if cause == nil {
 					cause = fmt.Errorf("indexer: payload generation %d exited before publication", generationID)
 				}
+				attemptFrom(ctx).failed(generationID, generationFailureCause(ctx, cause))
 				b.abandon(cleanupCtx, generationID, generationFailureReason(ctx, cause, "working-tree build abandoned before publication"))
 			}
 		}()
 		var cloneProjection *cloneFollowupProjection
+		// A build prepared outside the lane still has to queue for it: a
+		// mutation goes on canceling that one.
+		if lane, _ := ctx.Value(importBuildLaneKey{}).(*importBuildLane); lane == nil || !lane.detached {
+			if err := holdByteMutation(ctx, true); err != nil {
+				return err
+			}
+		}
 		delta, err := b.runEditDelta(ctx, req, plan, handle, &report, &cloneProjection)
 		if err != nil {
 			return err
 		}
 		recordLastEditDelta(delta)
-		markPublicationPhase(ctx, PublicationExtracted)
+		markPayloadPhase(ctx, generationID, PublicationExtracted)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -553,7 +568,7 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 		}
 		enrichTx, enrichIO, enrichStarted := store_sqlite.WriteTransactionsBegun(), editDeltaProcessIO(), time.Now()
 		enrichWrites := handle.WriteMark()
-		enrichCPU, enrichStore := processCPUTime(), b.storeWaitMark()
+		enrichCPU, enrichStore := platform.MarkProcessCPU(), b.storeWaitMark()
 		b.runEnrichment(ctx, req, handle, &report)
 		enrichStageMs := float64(time.Since(enrichStarted).Microseconds()) / 1000
 		if err := ctx.Err(); err != nil {
@@ -590,7 +605,7 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 				// the provider's lines); the rest of ms settles and claims
 				// the stage's rows.
 				zap.Float64("stage_ms", enrichStageMs),
-				zap.Float64("cpu_ms", float64((processCPUTime()-enrichCPU).Microseconds())/1000),
+				processCPUField("cpu_ms", enrichCPU, platform.MarkProcessCPU()),
 				zap.Any("store_io", storeWaitMillis(b.storeWaitMark().Split(enrichStore))),
 				zap.Int64("major_faults", editDeltaProcessIO().since(enrichIO).majorFaults),
 				zap.Inline(patchWriteLog{split: handle.WriteMark().Since(enrichWrites)}),
@@ -599,7 +614,7 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 				zap.Int("node_claims", delta.EnrichmentNodeClaims))
 		}
 		report.Work.mark("enrich")
-		markPublicationPhase(ctx, PublicationSemanticDone)
+		markPayloadPhase(ctx, generationID, PublicationSemanticDone)
 		if err := b.declareProducers(req, handle, &report); err != nil {
 			return err
 		}
@@ -611,6 +626,9 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 		}
 		report.Work.mark("separate_masks_producers")
 		if req.PrePublish != nil {
+			if req.contentProof.active() && !req.contentProof.isUnbounded() {
+				defer pauseTreeMoveAbort(ctx)()
+			}
 			if err := b.measurePrepublish(&report, func() error {
 				return req.PrePublish(req.contentProof.readSet(ctx, plan.indexed, plan.deleted), generationID)
 			}); err != nil {
@@ -625,7 +643,7 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 		if err := stampBuiltGeneration(ctx, handle); err != nil {
 			return err
 		}
-		markPublicationPhase(ctx, PublicationPayloadFlushed)
+		markPayloadPhase(ctx, generationID, PublicationPayloadFlushed)
 		var publishErr error
 		if delta.contractInputWitness != nil {
 			publishErr = b.Store.PublishPayloadGenerationWithInputWitness(ctx, generationID, time.Now().Unix(), delta.contractInputWitness)
@@ -645,10 +663,12 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 			delta.carryRegistry(generationID)
 		}
 		report.Work.mark("publish")
-		markPublicationPhase(ctx, PublicationPublished)
+		markPayloadPhase(ctx, generationID, PublicationPublished)
 		published = true
 		return nil
 	}()
+	// Refused or torn, the build must not start over while a mutation waits.
+	_ = holdByteMutation(ctx, false)
 	report.Work.finish(b.Store, generationID, &report)
 	report.Duration = time.Since(started)
 	return generationID, report, buildErr
@@ -732,7 +752,7 @@ func (b *SparseGenerationBuilder) runEditDelta(
 		}
 		return b.Store.ReaderWaitMark()
 	}
-	cpuLast, storeLast := processCPUTime(), storeMark()
+	cpuLast, storeLast := platform.MarkProcessCPU(), storeMark()
 	out.PhaseWALBytes = make(map[string]int64)
 	out.PhaseWALReset = make(map[string]bool)
 	out.PhaseMainBytes = make(map[string]int64)
@@ -753,8 +773,10 @@ func (b *SparseGenerationBuilder) runEditDelta(
 		now := editDeltaProcessIO()
 		out.PhaseFaults[name] += now.since(ioLast).majorFaults
 		ioLast = now
-		cpuNow, storeNow := processCPUTime(), storeMark()
-		out.PhaseCPU[name] += cpuNow - cpuLast
+		cpuNow, storeNow := platform.MarkProcessCPU(), storeMark()
+		if used, ok := cpuNow.Since(cpuLast); ok {
+			out.PhaseCPU[name] += used
+		}
 		split := storeNow.Split(storeLast)
 		out.PhaseReaderWait[name] += split.Gate + split.ReadPool
 		acc := out.PhaseStoreWaits[name]
@@ -821,6 +843,11 @@ func (b *SparseGenerationBuilder) runEditDelta(
 		}
 	}
 	dw := graph.NewDeltaWriter(req.Base, handle)
+	// A base with a cache key is a stack of published generations the caller
+	// keeps leased; any other may read the live corpus.
+	if _, fixed := editDeltaBaseCacheKey(req.Base, b.Store); fixed {
+		dw.SetFixedBase()
+	}
 	layerRowsOf = func() int { return dw.DeltaStats().LayerRowsRead }
 	// The per-stack caches (edit_delta_contract_cache.go). Over a dirty chain
 	// they are kept for the stack below it and the delta composes the chain's
@@ -992,14 +1019,14 @@ func (b *SparseGenerationBuilder) runEditDelta(
 	// content hash among them), which an inert save leaves unwritten.
 	// The resolver catch-up is the engine's largest phase with no log of its
 	// own; the delta times it and counts the pages it brings in.
-	idx.incrementalResolveFilesHook = func(frontier []string) []string {
+	idx.incrementalResolveFilesHook = func(frontier []string) *resolver.ResolveStats {
 		started, io := time.Now(), editDeltaProcessIO()
 		stats := idx.resolver.ResolveFilesAndIncoming(frontier)
 		used := editDeltaProcessIO().since(io)
 		out.ResolveFrontier += len(frontier)
 		out.ResolveDuration += time.Since(started)
 		out.ResolveFaults += used.majorFaults
-		return stats.DroppedFiles
+		return stats
 	}
 	// Each engine pass is split into the stages the engine announces
 	// (observeIncrementalCatchup): the reconcile before the resolver, then
@@ -1127,6 +1154,7 @@ func (b *SparseGenerationBuilder) runEditDelta(
 	idx.incrementalCatchupHook = nil
 	report.Work.mark("pass")
 	report.ChangedBodyFiles = idx.cloneChangedBodyFiles()
+	report.MissingExtendedConfigs = idx.missingParentsOf(plan)
 
 	// A change-set file whose save is inert (its content fingerprints are
 	// the stored ones) keeps the rows the view below holds, as the primary
@@ -1352,7 +1380,6 @@ func (b *SparseGenerationBuilder) runEditDelta(
 			zap.Bool("contract_registry_cached", out.ContractRegistryCached),
 			zap.Bool("base_projection_cache", baseCache != nil && baseCache.MaxBytes() > 0),
 			zap.Any("phase_major_faults", out.PhaseFaults),
-			zap.Any("phase_cpu_ms", editDeltaPhaseMillis(out.PhaseCPU)),
 			zap.Any("phase_reader_wait_ms", editDeltaPhaseMillis(out.PhaseReaderWait)),
 			zap.Any("phase_store_waits", editDeltaPhaseStoreWaits(out.PhaseStoreWaits)),
 			zap.Any("phase_sched_wait_ms", editDeltaPhaseMillis(out.PhaseSchedWait)),
@@ -1369,11 +1396,15 @@ func (b *SparseGenerationBuilder) runEditDelta(
 			// delta's writes and evictions grow with it until a fold.
 			zap.Int("chain_depth", len(dw.StackShape())-1),
 		}
+		if len(out.PhaseCPU) > 0 {
+			fields = append(fields, zap.Any("phase_cpu_ms", editDeltaPhaseMillis(out.PhaseCPU)))
+		}
 		if idx.contractRegistryLoadPhases != nil {
 			fields = append(fields, zap.Any("contract_registry_phases", idx.contractRegistryLoadPhases))
 		}
 		fields = append(fields, zap.String("stack_cache_key", editDeltaKeyDigest(out.StackCacheKey)),
-			zap.Int("chain_layers_overlaid", out.ChainLayersOverlaid))
+			zap.Int("chain_layers_overlaid", out.ChainLayersOverlaid),
+			zap.Bool("live_base", !dw.LayerOverFixedBase()))
 		if keeper := dw.ChainLayerRowsKeeper(); keeper != nil {
 			layers, rows, hits, loads, declined := keeper.Counters()
 			out.ChainKeeper = [5]int{layers, rows, hits, loads, declined}

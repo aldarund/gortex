@@ -64,8 +64,14 @@ func TestPlanDeepTierByEvent(t *testing.T) {
 			if _, err := f.planner.Validate(t.Context(), flipped, "", nil); err == nil {
 				t.Fatal("a resealed manifest whose deep flag disagrees with its matrix validated")
 			}
-			if summary := m.Summary(); !strings.Contains(summary, "Deep-only work") {
-				t.Fatalf("summary does not report the deep-only work:\n%s", summary)
+			state := "omitted"
+			if tc.deep {
+				state = "included"
+			}
+			for _, want := range []string{"macOS watcher race job: **" + state, "Bench harness tests: **" + state} {
+				if summary := m.Summary(); !strings.Contains(summary, want) {
+					t.Fatalf("summary lacks %q:\n%s", want, summary)
+				}
 			}
 		})
 	}
@@ -149,11 +155,11 @@ func TestReadme(t *testing.T) {
 		Race: runtime.GOOS == "linux", Windows: runtime.GOOS == "windows", Workers: 2, Env: fixtureEnv(), Output: io.Discard,
 	})
 	if !errors.Is(err, ErrTestsFailed) || !slices.ContainsFunc(report.Failures, func(e Evidence) bool {
-		return strings.Contains(e.Title, "example.org/fixture/bench/load TestReadme") && strings.Contains(e.Output, "invalid harness instructions")
+		return strings.Contains(e.Title, "load:1/1 TestReadme") && strings.Contains(e.Output, "invalid harness instructions")
 	}) {
 		t.Fatalf("lost the README failure: %v, evidence: %+v", err, report.Failures)
 	}
-	if _, ok := report.Durations["rest example.org/fixture/bench/load TestBenchFixture"]; !ok {
+	if _, ok := report.Durations["load:1/1 TestBenchFixture"]; !ok {
 		t.Fatal("the owner's other tests did not run")
 	}
 }
@@ -336,14 +342,14 @@ func TestRunnerBenchOnlyKeepsAgentLoopFailures(t *testing.T) {
 		Race: runtime.GOOS == "linux", Windows: runtime.GOOS == "windows", Workers: 2, Env: fixtureEnv(), Output: io.Discard,
 	})
 	if !errors.Is(err, ErrTestsFailed) || !slices.ContainsFunc(report.Failures, func(e Evidence) bool {
-		return strings.Contains(e.Title, "bench/load TestAgentLoop") && strings.Contains(e.Output, "incorrect agent-loop score")
+		return strings.Contains(e.Title, "load:1/1 TestAgentLoop") && strings.Contains(e.Output, "incorrect agent-loop score")
 	}) {
 		t.Fatalf("lost the agent-loop failure: %v, evidence: %+v", err, report.Failures)
 	}
-	if _, ok := report.Durations["rest example.org/fixture/bench/load TestSibling"]; !ok {
+	if _, ok := report.Durations["load:1/1 TestSibling"]; !ok {
 		t.Fatal("the rest of the harness did not run")
 	}
-	if _, ok := report.Durations["rest example.org/fixture/cmd/gortex TestCLI"]; ok {
+	if _, ok := report.Durations["gortex:1/1 TestCLI"]; ok {
 		t.Fatal("the CLI shared a partition but was not selected")
 	}
 }
@@ -398,7 +404,7 @@ func TestRunnerPushSkipsTheBenchHarnessAndDeepRunsRunIt(t *testing.T) {
 	f.pkg("bench/load", "func Value() int { return 42 }", "TestBenchFixture")
 	head := f.commit()
 	partition := restCLIBenchPartition
-	const cliTest, benchTest = "rest example.org/fixture/cmd/gortex TestCLIFixture", "rest example.org/fixture/bench/load TestBenchFixture"
+	const cliTest, benchTest = "gortex:1/1 TestCLIFixture", "load:1/1 TestBenchFixture"
 	for _, tc := range []struct {
 		event string
 		bench bool

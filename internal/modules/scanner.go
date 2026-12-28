@@ -420,8 +420,9 @@ func parseYarnHeaderNames(header string) []string {
 }
 
 // ParsePnpmLock walks a pnpm v6+ lockfile (real YAML, top-level
-// `packages` map keyed by `/<name>@<version>` paths). Each entry
-// resolves to one Spec with the canonical name+version.
+// `packages` map keyed by `/<name>@<version>` paths, without the
+// slash since v9). Each registry entry resolves to one Spec with the
+// canonical name+version. Local, git and tarball sources are skipped.
 func ParsePnpmLock(source []byte) []Spec {
 	if len(source) == 0 {
 		return nil
@@ -460,21 +461,21 @@ func ParsePnpmLock(source []byte) []Spec {
 		if !inPackages {
 			continue
 		}
-		// Per-pkg block headers look like `  /<name>@<version>:`
-		// at exactly two-space indent. Sub-keys are deeper.
-		if !strings.HasPrefix(raw, "  /") {
+		// Per-pkg block headers look like `  /<name>@<version>:` (v6) or
+		// `  <name>@<version>:` (v9, which quotes scoped names) at exactly
+		// two-space indent. Sub-keys are deeper.
+		if !strings.HasPrefix(raw, "  ") || strings.HasPrefix(raw, "   ") {
 			continue
 		}
-		key := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(raw), "/"), ":")
-		key = strings.TrimSuffix(key, "(") // strip peer-suffix start when present
-		// The version is the last `@` segment, accounting for
-		// scoped packages (which start with `@scope/`).
-		var atIdx int
-		if strings.HasPrefix(key, "@") {
-			atIdx = strings.LastIndex(key, "@")
-		} else {
-			atIdx = strings.Index(key, "@")
+		key := strings.Trim(strings.TrimSuffix(trimmed, ":"), `'"`)
+		key = strings.TrimPrefix(key, "/")
+		key, _, _ = strings.Cut(key, "(") // peer suffix, `(react@18.2.0)`
+		if key == "" {
+			continue
 		}
+		// The version follows the first `@` that isn't the start of a
+		// scope. A later one belongs to a peer or a source URL.
+		atIdx := strings.Index(key[1:], "@") + 1
 		if atIdx <= 0 {
 			continue
 		}
@@ -484,7 +485,16 @@ func ParsePnpmLock(source []byte) []Spec {
 		if i := strings.Index(version, "_"); i >= 0 {
 			version = version[:i]
 		}
-		if name == "" || version == "" {
+		// A colon means a file, git or tarball source (`file:../lib`).
+		if name == "" || version == "" || strings.Contains(version, ":") {
+			continue
+		}
+		// In v6 the key can be the source itself, with an `@` in its path.
+		bare := name
+		if strings.HasPrefix(name, "@") {
+			_, bare, _ = strings.Cut(name, "/")
+		}
+		if strings.ContainsAny(bare, ":/") {
 			continue
 		}
 		dedupKey := name + "@" + version
@@ -994,17 +1004,7 @@ func LinkImportsIn(g graph.Store, importNodes []*graph.Node, specs []Spec, ownMo
 	if g == nil || len(specs) == 0 || len(importNodes) == 0 {
 		return 0
 	}
-	// Index specs by path once. When two specs share a path (which
-	// should not happen in a well-formed manifest), the first wins —
-	// matching the previous sorted-slice implementation.
-	specByPath := make(map[string]Spec, len(specs))
-	for _, s := range specs {
-		if _, ok := specByPath[s.Path]; ok {
-			continue
-		}
-		specByPath[s.Path] = s
-	}
-
+	specByPath := SpecsByPath(specs)
 	edges := make([]*graph.Edge, 0, len(importNodes))
 	for _, n := range importNodes {
 		if n.Kind != graph.KindImport {
@@ -1014,12 +1014,8 @@ func LinkImportsIn(g graph.Store, importNodes []*graph.Node, specs []Spec, ownMo
 		if importPath == "" {
 			continue
 		}
-		if ownModulePath != "" && (importPath == ownModulePath ||
-			strings.HasPrefix(importPath, ownModulePath+"/")) {
-			continue
-		}
-		spec, ok, _ := matchLongestPrefix(importPath, specByPath)
-		if !ok {
+		spec := ImportProvider(importPath, specByPath, ownModulePath)
+		if spec.Path == "" {
 			continue
 		}
 		moduleID := ModuleNodeID(spec.Ecosystem, spec.Path, spec.Version)
@@ -1034,6 +1030,30 @@ func LinkImportsIn(g graph.Store, importNodes []*graph.Node, specs []Spec, ownMo
 	}
 	g.AddBatch(nil, edges)
 	return len(edges)
+}
+
+// SpecsByPath indexes specs by path. When two specs share a path (which
+// should not happen in a well-formed manifest), the first wins.
+func SpecsByPath(specs []Spec) map[string]Spec {
+	byPath := make(map[string]Spec, len(specs))
+	for _, s := range specs {
+		if _, ok := byPath[s.Path]; !ok {
+			byPath[s.Path] = s
+		}
+	}
+	return byPath
+}
+
+// ImportProvider returns the spec LinkImportsIn links an import path to, or a
+// zero Spec when it links it to none: no spec covers the path, or the path is
+// inside the module ownModulePath names.
+func ImportProvider(importPath string, specByPath map[string]Spec, ownModulePath string) Spec {
+	if ownModulePath != "" && (importPath == ownModulePath ||
+		strings.HasPrefix(importPath, ownModulePath+"/")) {
+		return Spec{}
+	}
+	spec, _, _ := matchLongestPrefix(importPath, specByPath)
+	return spec
 }
 
 // matchLongestPrefix returns the spec whose path is the longest exact

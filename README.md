@@ -152,12 +152,12 @@ Contracts get canonical IDs such as `http::GET::/api/users/{id}`, so orphans and
   graph.
 - **Memory that outlives the session.** Decisions, gotchas and invariants are stored against the symbols they concern and surface
   when the next agent touches that code.
-- **Share one graph over HTTP.** `gortex daemon --http-addr` serves the MCP Streamable HTTP endpoint and a versioned `/v1` REST API,
-  with token auth for non-local binds ([server](docs/server.md)).
+- **Share one graph over HTTP.** `gortex daemon start --http-addr` serves the MCP Streamable HTTP endpoint and a versioned `/v1` REST API,
+  with token auth ([server](docs/server.md)).
 
 ## Languages
 
-258 languages and file formats, in three tiers: dedicated tree-sitter extractors, regex extractors, and signature-level parsing
+275+ languages and file formats, in three tiers: dedicated tree-sitter extractors, regex extractors, and signature-level parsing
 for the long tail, plus Jupyter and Databricks notebooks. Compiler-grade resolution comes from 20 language-server integrations
 covering Go, TypeScript / JavaScript, Python, Rust, C / C++ / Objective-C, Java, Kotlin, C#, Ruby, PHP, Lua, Swift, Haskell,
 Elixir, OCaml, Zig and MQL, and from imported SCIP indexes ([languages](docs/languages.md), [LSP](docs/lsp.md)).

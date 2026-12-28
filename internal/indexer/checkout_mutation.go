@@ -137,13 +137,14 @@ func (l *CheckoutLifecycle) beginCheckoutMutation(ctx context.Context, checkoutI
 	}
 	checkout, found, err := l.catalog.GetCheckout(ctx, checkoutID)
 	if err != nil {
-		return nil, err
+		return nil, checkoutMutationDeadlineBusy(ctx, err)
 	}
 	if !found || !sameMutationRoot(checkout.RootPath, expectedRoot) {
 		return nil, fmt.Errorf("%w: checkout root changed", ErrCheckoutMutationStale)
 	}
 	witness := l.mutationRefusalWitness(checkout, expectedRouteEpoch)
 	defer func() {
+		resultErr = checkoutMutationDeadlineBusy(ctx, resultErr)
 		if selected != nil && selected.CheckoutID == checkoutID && checkout.Incarnation == incarnation {
 			// Deeper admission evidence wins over selection evidence. Never
 			// fetch a replacement row after the failure to fill this gap.
@@ -439,6 +440,17 @@ func checkoutMutationAdmissionError(ctx context.Context, stage string, err error
 	return err
 }
 
+// checkoutMutationDeadlineBusy reports the end of the caller's deadline during any
+// step of admission as the busy refusal a wait for the lock gives, so that the
+// caller can retry. A proof that the checkout moved on stays what it is.
+func checkoutMutationDeadlineBusy(ctx context.Context, err error) error {
+	if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() == nil ||
+		errors.Is(err, ErrCheckoutMutationBusy) || errors.Is(err, ErrCheckoutMutationStale) {
+		return err
+	}
+	return checkoutMutationAdmissionError(ctx, "checkout admission", err)
+}
+
 // Refresh publishes the edited checkout through its sparse coordinator, never
 // through the primary's incremental indexer. Nil error promises an active route
 // containing both resulting generations. A failure leaves a retry to Close.
@@ -448,7 +460,7 @@ func checkoutMutationAdmissionError(ctx context.Context, stage string, err error
 // lock-then-lane order the coordinator's own builds use. A wait that runs out
 // reports the same busy identity and stage admission used to, and leaves the
 // withdrawn route for Close to retry.
-func (m *CheckoutMutation) Refresh(ctx context.Context) (CheckoutCycle, error) {
+func (m *CheckoutMutation) Refresh(ctx context.Context) (out CheckoutCycle, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed || !m.prepared || m.refreshQueued || m.physicalBatch != nil {
@@ -467,6 +479,7 @@ func (m *CheckoutMutation) Refresh(ctx context.Context) (CheckoutCycle, error) {
 	laneQueued := time.Now()
 	laneBefore := m.coordinator.gate.Stats()
 	finishWait := BeginPublicationWait(ctx, m.checkout.CheckoutID, "shared_build_lane")
+	ctx = m.coordinator.gate.withAttempt(ctx, "checkout_mutation", m.checkout.CheckoutID, nil)
 	releaseLane, err := m.coordinator.gate.AcquireForFamily(ctx, ViewBuildInteractive, m.coordinator.familyID)
 	finishWait()
 	if err != nil {
@@ -482,6 +495,7 @@ func (m *CheckoutMutation) Refresh(ctx context.Context) (CheckoutCycle, error) {
 		}
 	}
 	defer releaseLane()
+	defer func() { attemptFrom(ctx).finish(&out, err) }()
 	defer m.coordinator.gate.NoteHolder(ViewBuildLaneHolder{
 		Kind: "checkout_mutation", CheckoutID: m.checkout.CheckoutID,
 		Priority: viewBuildPriorityLabel(ViewBuildInteractive), Generation: m.route.DirtyGenerationID,
@@ -499,7 +513,7 @@ func (m *CheckoutMutation) Refresh(ctx context.Context) (CheckoutCycle, error) {
 	// An edit's republish: its build takes the interactive shadow-admission
 	// budget (shadowAdmissionWaitFor), which the lease's context does not
 	// otherwise announce (it carries no refresh ticket).
-	out := m.coordinator.reconcile(withInteractiveBuild(ctx))
+	out = m.coordinator.reconcile(withInteractiveBuild(ctx))
 	out.Admission = admission
 	recordCoordinatorCycle(out)
 	m.coordinator.logSlowAdmission("synchronous checkout mutation", 0, admission)
@@ -520,6 +534,7 @@ func (m *CheckoutMutation) Refresh(ctx context.Context) (CheckoutCycle, error) {
 		return out, ErrCheckoutMutationPending
 	}
 	m.route, m.fresh = route, true
+	m.coordinator.holdTypecheckRepair()
 	return out, nil
 }
 
@@ -835,6 +850,7 @@ func (c *CheckoutCoordinator) admitSourceMutation() bool {
 	if c.queuedMutationYield != nil {
 		c.queuedMutationYield()
 	}
+	c.interruptTypecheckRepair()
 	return true
 }
 

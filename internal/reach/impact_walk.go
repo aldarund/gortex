@@ -17,7 +17,15 @@ const MaxImpactEntriesPerTier = 50
 type Status struct {
 	Truncated      bool
 	AmbiguousOwner bool
-	Inferred       [3][]string
+	// Pending says a repository the walk may cross has relations an earlier
+	// mutation still owes, so a dependent may be missing. It describes one
+	// read and is never part of a published record.
+	Pending bool
+	// MutationRunning means a mutation held the topology gate, so rows it was
+	// replacing may be missing. Truncated is set too, unless the lookup is a
+	// plain miss.
+	MutationRunning bool
+	Inferred        [3][]string
 }
 
 func (s Status) InferredCount() int {
@@ -27,19 +35,32 @@ func (s Status) InferredCount() int {
 // Incomplete reports whether returning just the ordinary tiers would lose
 // evidence. Status-aware callers use Truncated to test the walk itself.
 func (s Status) Incomplete() bool {
-	return s.Truncated || s.AmbiguousOwner || s.InferredCount() != 0
+	return s.Truncated || s.Pending || s.AmbiguousOwner || s.InferredCount() != 0
 }
 
 // WalkImpactLive walks the selected reader once for all seeds, without
 // consulting base-store records. Consume each tier before reading the next,
 // so a later deadline cannot erase already observed impact. Returning false
 // stops the walk with an incomplete result.
+//
+// The walk takes no gate, so relations parked before it or while it ran make
+// the status Pending. Only a WithParkedWait caller waits for them first.
 func WalkImpactLive(ctx context.Context, r graph.Reader, seeds []string, candidateLimit int, consume func(int, []Entry) bool) Status {
-	return walkImpact(ctx, r, seeds, candidateLimit, nil, consume)
+	parked := seedsParked(ctx, r, seeds)
+	if parked && awaitUnparked(ctx, storeBelow(r), seedsScope(ctx, r, seeds)) {
+		parked = seedsParked(ctx, r, seeds)
+	}
+	status := walkImpact(ctx, r, seeds, candidateLimit, nil, consume)
+	if parked || seedsParked(ctx, r, seeds) {
+		status.Pending = true
+		MarkParkedRead(ctx)
+	}
+	return status
 }
 
-// A source keeps its first eligible edge. Only files can be promoted by a
-// later call; only parameters can supply an indirect signature dependency.
+// A source keeps its first eligible edge, but a mere name match gives way to a
+// later edge that isn't one. Only files can be promoted by a later call; only
+// parameters can supply an indirect signature dependency.
 type impactCandidate struct {
 	first, call *graph.Edge
 	hasType     bool
@@ -51,6 +72,22 @@ func impactEntry(id string, edge *graph.Edge) Entry {
 		label = edge.ConfidenceLabel
 	}
 	return Entry{ID: id, Conf: edge.Confidence, Label: label}
+}
+
+// NameOnly reports the confidence and label of an edge that was only matched by
+// name. AnalyzeImpact lists a row with such an edge at depth 1 and drops it
+// below.
+func NameOnly(conf float64, label string) bool {
+	return conf == 0 && label == "INFERRED"
+}
+
+// outranks reports whether edge should stand for its source instead of chosen.
+func outranks(edge, chosen *graph.Edge) bool {
+	if chosen == nil {
+		return true
+	}
+	was, is := impactEntry("", chosen), impactEntry("", edge)
+	return NameOnly(was.Conf, was.Label) && !NameOnly(is.Conf, is.Label)
 }
 
 // walkImpact is the admission point for live, lazy, and published impact.
@@ -101,9 +138,11 @@ func walkImpact(ctx context.Context, r graph.Reader, seeds []string, remaining i
 				c := candidates[e.From]
 				if c.first == nil {
 					ids = append(ids, e.From)
+				}
+				if outranks(e, c.first) {
 					c.first = e
 				}
-				if c.call == nil && e.Kind == graph.EdgeCalls {
+				if e.Kind == graph.EdgeCalls && outranks(e, c.call) {
 					c.call = e
 				}
 				// A parameter can have several type targets in this frontier.

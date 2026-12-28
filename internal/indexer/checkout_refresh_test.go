@@ -173,7 +173,7 @@ func TestCheckoutRefreshCarriedTicketDoesNotReportFinalCycleAsFirstTry(t *testin
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newCoordinatorFixture(t)
-			synctest.Test(t, func(t *testing.T) {
+			f.bubble(t, func(t *testing.T) {
 				gate := newViewBuildGateWithLimits(0, defaultBackgroundViewBuildQueueLimit)
 				gate.Open()
 				c := f.coordinator(t, CheckoutCoordinatorConfig{Gate: gate, Debounce: time.Hour, debounceDemand: true})
@@ -392,6 +392,18 @@ func TestCheckoutRefreshWALBackoff(t *testing.T) {
 		time.Sleep(6 * time.Second)
 		synctest.Wait()
 		after := viewmetrics.Read()
+		for range 2 {
+			refused, retry, ok := viewmetrics.CheckoutRefreshWALCounts()
+			if !ok {
+				t.Fatal("interactive WAL counters unavailable")
+			}
+			for event, got := range map[string]int64{viewmetrics.RefreshWALRefused: refused, viewmetrics.RefreshWALRetry: retry} {
+				key := viewmetrics.CheckoutRefreshWALTotal + "{event=" + event + "}"
+				if want := after.Counters[key]; got != want {
+					t.Fatalf("passive %s count = %d, producer has %d", key, got, want)
+				}
+			}
+		}
 		for event, want := range map[string]int64{"refused": 9, "retry": 8} {
 			key := viewmetrics.CheckoutRefreshWALTotal + "{event=" + event + "}"
 			if got := counterDeltaKey(before, after, key); got != want {
@@ -405,7 +417,7 @@ func TestCheckoutRefreshWALBackoff(t *testing.T) {
 // sample keeps the queue nonempty, but starts a new run of WAL refusals.
 func TestCheckoutRefreshWALPublicationResetsBackoffWithLateTicket(t *testing.T) {
 	f := newCoordinatorFixture(t)
-	synctest.Test(t, func(t *testing.T) {
+	f.bubble(t, func(t *testing.T) {
 		c := f.coordinator(t, CheckoutCoordinatorConfig{})
 		l := &CheckoutLifecycle{catalog: f.catalog, store: f.store, coordinators: map[string]*CheckoutCoordinator{f.checkoutID: c}}
 		var attempts atomic.Int32
@@ -909,6 +921,30 @@ func TestCheckoutMutationConcurrentAdmissionIsBoundedByCaller(t *testing.T) {
 	}
 	if !errors.Is(got.err, context.DeadlineExceeded) || !errors.Is(got.err, ErrCheckoutMutationBusy) {
 		t.Fatalf("admission did not preserve caller deadline: error=%v", got.err)
+	}
+}
+
+// The caller's deadline can also end in a catalog read before or after the wait
+// for the lock. Only that end is busy: a moved checkout stays stale, and a limit
+// of a single step is not the caller's.
+func TestCheckoutMutationDeadlineInAnyStepIsBusy(t *testing.T) {
+	f, _, l := newCheckoutMutationFixture(t)
+	expired, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	m, err := l.BeginCheckoutMutation(expired, f.checkoutID, f.worktree, f.route().RouteEpoch)
+	if m != nil {
+		m.Close()
+		t.Fatal("admitted after the deadline")
+	}
+	if !errors.Is(err, ErrCheckoutMutationBusy) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("the end of the caller's deadline is not reported as busy: %v", err)
+	}
+	stale := fmt.Errorf("%w: %w", ErrCheckoutMutationStale, context.DeadlineExceeded)
+	if errors.Is(checkoutMutationDeadlineBusy(expired, stale), ErrCheckoutMutationBusy) {
+		t.Fatal("a moved checkout is reported as busy")
+	}
+	if errors.Is(checkoutMutationDeadlineBusy(t.Context(), context.DeadlineExceeded), ErrCheckoutMutationBusy) {
+		t.Fatal("a step's own limit is reported as the caller's")
 	}
 }
 

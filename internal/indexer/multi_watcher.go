@@ -15,6 +15,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/pathkey"
 )
 
@@ -172,6 +173,9 @@ type MultiWatcher struct {
 	// across repositories so a fleet-wide fallback does not retry as a herd.
 	promoteSem chan struct{}
 
+	// readingAhead is the read of the resolver inputs Start launches.
+	readingAhead sync.WaitGroup
+
 	// onWatcherCreated is an optional test hook invoked in createWatcher before
 	// Start runs. Nil in production.
 	onWatcherCreated func(prefix string, w *Watcher)
@@ -291,6 +295,9 @@ func (mw *MultiWatcher) createWatcher(prefix string, cfg config.WatchConfig) err
 	w.batchReindex = func(paths []string) (*IndexResult, error) {
 		return mw.multi.IncrementalReindexRepo(prefix, paths)
 	}
+	w.treeReindex = func(stop context.Context) (*IndexResult, error) {
+		return mw.multi.reconcileRepo(prefix, nil, nil, stop)
+	}
 	w.discoverReindex = func(paths []string) (*IndexResult, error) {
 		return mw.multi.incrementalDiscoverRepo(prefix, paths)
 	}
@@ -306,8 +313,13 @@ func (mw *MultiWatcher) configureGitWatcher(prefix string, gw *GitWatcher) {
 	gw.currentIndexer = func() *Indexer {
 		return mw.multi.GetIndexer(prefix)
 	}
+	var stop context.Context
+	if w := mw.watchers[prefix]; w != nil {
+		stop = w.stopCtx
+	}
+	gw.stop = stop
 	gw.batchReindex = func(paths []string) (*IndexResult, error) {
-		return mw.multi.IncrementalReindexRepo(prefix, paths)
+		return mw.multi.reconcileRepo(prefix, paths, nil, stop)
 	}
 }
 
@@ -683,6 +695,8 @@ func (mw *MultiWatcher) Start() error {
 		})
 	}
 
+	mw.readResolverInputsAhead(prefixes)
+
 	var wg sync.WaitGroup
 	for _, entry := range launchable {
 		wg.Add(1)
@@ -933,6 +947,44 @@ func (mw *MultiWatcher) forwardEvents(_ string, w *Watcher, forwarder *watcherFo
 	}
 }
 
+// readResolverInputsAhead reads, off the repository lanes, the store rows a
+// save's resolve lists. After a restart they are on disk only, and the first
+// save would read them while holding its lane. One repository at a time: a
+// save that comes earlier reads its own.
+func (mw *MultiWatcher) readResolverInputsAhead(prefixes []string) {
+	mw.readingAhead.Add(1)
+	go func() {
+		defer mw.readingAhead.Done()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			select {
+			case <-mw.done:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		for _, prefix := range prefixes {
+			idx := mw.multi.GetIndexer(prefix)
+			if idx == nil || idx.resolver == nil {
+				continue
+			}
+			if _, stored := idx.graph.(*store_sqlite.Store); !stored {
+				continue
+			}
+			started := time.Now()
+			if err := idx.resolver.ReadPassInputs(ctx, idx.repoPrefix); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				mw.logger.Debug("multi-watcher: resolver inputs not read ahead", zap.String("repo", prefix), zap.Error(err))
+				continue
+			}
+			mw.logger.Info("multi-watcher: resolver inputs read ahead", zap.String("repo", prefix), zap.Duration("elapsed", time.Since(started)))
+		}
+	}()
+}
+
 // Stop halts all per-repo watchers and cleans up resources.
 func (mw *MultiWatcher) Stop() error {
 	return mw.StopContext(context.Background())
@@ -1019,6 +1071,7 @@ func (mw *MultiWatcher) completeStop(plan multiWatcherStopPlan) error {
 	// reconciliation cannot touch a stopped watcher or stale controller state.
 	waitTopologyDispatchDrains(plan.topologyDrains...)
 	waitWatcherForwarders(plan.forwarders...)
+	mw.readingAhead.Wait()
 
 	var firstErr error
 	for _, entry := range plan.watchers {

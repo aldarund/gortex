@@ -147,6 +147,20 @@ type prediction struct {
 	touchedFiles      []string
 	verificationFiles []verificationFile
 	repoPrefixes      []string
+
+	// Kept by impactWalk and guardFindings (change_analysis.go).
+	walk    *analysis.ImpactResult
+	guards  []analysis.GuardViolation
+	guarded bool // guards holds a finished evaluation, possibly an empty one
+}
+
+// whole reports whether the prediction read all it was asked about: every seed
+// is in the graph, and neither the simulation nor the impact walk stopped early.
+func (p *prediction) whole() bool {
+	if len(p.nodes) != len(p.impactIDs) || p.step != nil && p.step.issues != 0 {
+		return false
+	}
+	return p.impact == nil || !p.impact.LowerBound && !p.impact.Pending && p.impact.Risk != riskUnknown
 }
 
 // nodesForIDs resolves symbol IDs to graph nodes, dropping any that no longer
@@ -438,7 +452,7 @@ func (s *Server) lowerRangeSource(ctx context.Context, req mcp.CallToolRequest) 
 }
 
 func (s *Server) lowerSymbolSource(ctx context.Context, req mcp.CallToolRequest) (*prediction, error) {
-	ids := splitCSV(req.GetString("symbols", ""))
+	ids := splitSymbolIDField(req.GetString("symbols", ""))
 	if len(ids) == 0 {
 		return nil, fmt.Errorf("source=symbols requires a comma-separated `symbols` list")
 	}
@@ -449,26 +463,39 @@ func (s *Server) lowerSymbolSource(ctx context.Context, req mcp.CallToolRequest)
 	nodes := s.nodesForIDs(ctx, ids)
 	changed := make([]changedSymbolRef, 0, len(nodes))
 	files := make([]string, 0, len(nodes))
-	var bindings []string
+	// Like the diff and edit sources, keep locals and parameters (which
+	// change.detect reports) in the inventory the rules evaluate, but seed
+	// impact only from declarations: bindings have no callers of their own.
+	bindings := make(map[string]bool)
+	seedNodes := make([]*graph.Node, 0, len(nodes))
 	for _, n := range nodes {
 		if reach.IsImpactBinding(n.Kind) {
-			bindings = append(bindings, n.ID)
+			bindings[n.ID] = true
+		} else {
+			seedNodes = append(seedNodes, n)
 		}
 		changed = append(changed, refFromNode(n))
 		files = append(files, n.FilePath)
 	}
-	if len(bindings) != 0 {
-		return nil, errors.New(bindingImpactMessage(bindings))
+	impactIDs := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if !bindings[id] {
+			impactIDs = append(impactIDs, id)
+		}
+	}
+	var impact *analysis.ImpactResult
+	if len(impactIDs) > 0 {
+		impact = s.analyzeImpactLazy(ctx, impactIDs)
 	}
 	return &prediction{
 		source:            "symbols",
 		changed:           changed,
 		changedIDs:        ids,
-		impactIDs:         ids,
-		nodes:             nodes,
-		impact:            s.analyzeImpactLazy(ctx, ids),
+		impactIDs:         impactIDs,
+		nodes:             seedNodes,
+		impact:            impact,
 		touchedFiles:      dedupeStrings(files),
-		verificationFiles: verificationFilesForNodes(nodes),
+		verificationFiles: verificationFilesForNodes(seedNodes),
 	}, nil
 }
 
@@ -485,53 +512,19 @@ func (s *Server) lowerDiffSource(ctx context.Context, req mcp.CallToolRequest) (
 	if rootErr != nil {
 		return nil, rootErr
 	}
-	diff, err := analysis.MapGitWorktreeChangesContext(ctx, s.readerFor(ctx), repoRoot, repoPrefix, scope, base)
+	diff, err := contractGitDiffFn(ctx, s.readerFor(ctx), repoRoot, repoPrefix, scope, base)
 	if err != nil {
 		return nil, err
 	}
-	ids := make([]string, 0, len(diff.ChangedSymbols))
-	impactSeedIDs := make([]string, 0, len(diff.ChangedSymbols))
-	changed := make([]changedSymbolRef, 0, len(diff.ChangedSymbols))
-	for _, cs := range diff.ChangedSymbols {
-		ids = append(ids, cs.ID)
-		if !cs.Untracked && !reach.IsImpactBinding(graph.NodeKind(cs.Kind)) {
-			impactSeedIDs = append(impactSeedIDs, cs.ID)
-		}
-		changed = append(changed, changedSymbolRef{ID: cs.ID, Name: cs.Name, Kind: cs.Kind, File: cs.FilePath})
-	}
-	ids = dedupeStrings(ids)
-	impactSeedIDs = dedupeStrings(impactSeedIDs)
-	var impact *analysis.ImpactResult
-	if len(impactSeedIDs) > 0 {
-		impact = s.analyzeImpactLazy(ctx, impactSeedIDs)
-	}
-	return &prediction{
-		source:       "diff",
-		changed:      changed,
-		changedIDs:   ids,
-		impactIDs:    impactSeedIDs,
-		nodes:        s.nodesForIDs(ctx, impactSeedIDs),
-		impact:       impact,
-		touchedFiles: diff.ChangedFiles,
-		repoPrefixes: []string{repoPrefix},
-	}, nil
+	p := diffPrediction(repoPrefix, diff)
+	s.predictDiff(ctx, p)
+	return p, nil
 }
 
-// ruleFamilies returns the change-gate rule families configured for this
-// server, in evaluation order. Each implements analysis.RuleFamily; adding a
-// family (events, taint) is a registration here, not a new pipeline branch.
-func (s *Server) ruleFamilies() []analysis.RuleFamily {
-	fams := []analysis.RuleFamily{
-		guardsFamily{srv: s},
-		analysis.ArchitectureFamily{Config: s.architecture},
-	}
-	fams = append(fams, s.extraRuleFamilies()...)
-	return fams
-}
-
-// extraRuleFamilies returns rule families beyond the always-on guards +
-// architecture pair — populated as families (event boundaries, taint) come
-// online.
+// extraRuleFamilies returns the change-gate rule families beyond the always-on
+// guards + architecture pair (guardRuleFamilies). Each implements
+// analysis.RuleFamily; adding a family (events, taint) is a registration here,
+// not a new pipeline branch.
 func (s *Server) extraRuleFamilies() []analysis.RuleFamily {
 	var fams []analysis.RuleFamily
 	if len(s.eventRules) > 0 {
@@ -547,9 +540,9 @@ func (s *Server) evaluateChange(ctx context.Context, p *prediction) []analysis.G
 	if len(p.changedIDs) == 0 {
 		return nil
 	}
+	violations := s.guardFindings(ctx, p)
 	reader := s.readerFor(ctx)
-	var violations []analysis.GuardViolation
-	for _, fam := range s.ruleFamilies() {
+	for _, fam := range s.extraRuleFamilies() {
 		violations = append(violations, fam.Evaluate(reader, p.changedIDs)...)
 	}
 	return violations
@@ -592,7 +585,8 @@ func (s *Server) scoreChangeRisk(p *prediction) changeRisk {
 	}
 	centrality := s.changeCentrality(p)
 	maxPR, prNorm := centrality.maxPR, centrality.normalized()
-	score := int(100 * (0.6*saturate(float64(blast), 30) + 0.4*prNorm))
+	// saturate already answers on the 0..100 scale.
+	score := int(0.6*saturate(float64(blast), 30) + 40*prNorm)
 	if score > 100 {
 		score = 100
 	}
@@ -800,7 +794,9 @@ func buildVerificationCommand(p *prediction, locate review.GoPackageLocator) (st
 	testFiles := map[string]bool{}
 	if p.impact != nil {
 		for _, f := range p.impact.TestFiles {
-			if verificationPathInRepo(f, repoPrefix) {
+			// Rust tests have target-specific Cargo selectors. A directory is
+			// neither a Cargo invocation nor a Go package to pass to go test.
+			if path.Ext(f) != ".rs" && verificationPathInRepo(f, repoPrefix) {
 				testFiles[f] = true
 			}
 		}
@@ -908,6 +904,7 @@ func buildStopCondition(p *prediction, risk changeRisk, verCmd string) string {
 // assembleEnvelope is the EMIT stage — fold prediction + violations + risk +
 // classification into one verdict.
 func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations []analysis.GuardViolation) changeEnvelope {
+	p, cargoCommands := s.rustContractTests(ctx, p)
 	risk := s.scoreChangeRisk(p)
 	verdict := verdictAllow
 	var reasons []changeReason
@@ -1002,6 +999,17 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 	inference := contractRustInference(p)
 	candidates, commands := s.rustTestCandidates(ctx, &inference)
 	verCmd, verificationErr := buildVerificationCommand(p, s.goPackageLocator(ctx))
+	if verificationErr == nil && len(cargoCommands) != 0 {
+		if strings.HasPrefix(verCmd, "go ") {
+			cargoCommands = append(cargoCommands, verCmd)
+		} else if verCmd != "" {
+			// A directory hint is useful guidance, not a shell command.
+			reasons = append(reasons, changeReason{
+				Family: "verification", Severity: "info", Message: verCmd, Confidence: 1,
+			})
+		}
+		verCmd = strings.Join(cargoCommands, " && ")
+	}
 	if verificationErr != nil {
 		reasons = append(reasons, changeReason{
 			Family:     "verification",
@@ -1040,6 +1048,9 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 			"test_files":           p.impact.TestFiles,
 			"lower_bound":          p.impact.LowerBound,
 		}
+		if p.impact.Pending {
+			env.Blast["pending"] = true
+		}
 		if p.impact.UnverifiedParameterType {
 			env.Blast["unverified_parameter_type"] = true
 			env.Blast["inferred_count"] = p.impact.InferredCount
@@ -1065,6 +1076,13 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 	return env
 }
 
+func changeLoweringError(ctx context.Context, err error) (*mcp.CallToolResult, error) {
+	if ctxErr := requestContextError(ctx, err); ctxErr != nil {
+		return nil, ctxErr
+	}
+	return mcp.NewToolResultError(err.Error()), nil
+}
+
 func (s *Server) handleChangeContract(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	if s == nil || s.graph == nil {
 		return mcp.NewToolResultError("change_contract: server not fully initialised"), nil
@@ -1074,20 +1092,38 @@ func (s *Server) handleChangeContract(ctx context.Context, req mcp.CallToolReque
 	gaps := s.laggingMutationReceipts(ctx)
 	p, err := s.lowerChange(ctx, req)
 	if err != nil {
-		if ctxErr := requestContextError(ctx, err); ctxErr != nil {
-			return nil, ctxErr
-		}
-		return mcp.NewToolResultError(err.Error()), nil
+		return changeLoweringError(ctx, err)
 	}
 	if req.GetBool("ack", false) {
 		return s.handleRiskAck(ctx, req, p)
 	}
+	freshness := takeRequestFreshness(&req)
+	behind := freshness.requireFresh &&
+		s.labelRelations(ctx, gaps, p.changedIDs, p.touchedFiles).state != ""
+	waitStarted := time.Now()
 	if err := s.awaitConsumerFreshness(ctx, req, "relations", p.changedIDs, p.touchedFiles, time.Time{}); err != nil {
 		return nil, err
+	}
+	waited := time.Since(waitStarted)
+	// The change had to be read to learn what to wait for. If an edit in that
+	// scope was unpublished then and is published now, that read is out of
+	// date: take new evidence and read again. Otherwise the label still says
+	// what the answer lacks.
+	if behind && s.freshnessFor(ctx, "relations", p.changedIDs, p.touchedFiles).state == "" {
+		var release func()
+		ctx, gaps, release = s.renewReadEvidence(ctx, req)
+		defer release()
+		if p, err = s.lowerChange(ctx, req); err != nil {
+			return changeLoweringError(ctx, err)
+		}
 	}
 	violations := s.evaluateChange(ctx, p)
 	env := s.assembleEnvelope(ctx, p, violations)
 	label := s.labelRelations(ctx, gaps, p.changedIDs, nil)
 	res, err := s.respondJSONOrTOON(ctx, req, label.labelled(env))
-	return label.decorate(res), err
+	res = label.decorate(res)
+	if err == nil && freshness.requireFresh && label.state == "" && p.whole() {
+		res = s.proveConsumerFreshness(ctx, req, freshness, p.changedIDs, p.touchedFiles, waited, res)
+	}
+	return res, err
 }

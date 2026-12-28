@@ -81,6 +81,9 @@ type mutationWaiter struct {
 	ticket             *MutationTicket
 	tool               bool
 	native             bool
+	landed             bool        // body applied; a parked catch-up completes it
+	enqueued           os.FileInfo // the file when the ticket was issued
+	issued             time.Time
 	done               chan MutationResult
 	publication        *PublicationPhaseRecord
 	schedulingEntered  time.Time
@@ -214,6 +217,8 @@ type Watcher struct {
 	excludePolicyMu            sync.Mutex
 	excludePolicyPatterns      []string
 	excludePolicyMatcher       *excludes.Matcher
+	excludePolicyReused        bool        // the backend filter reuses the matcher; a check is scheduled
+	excludePolicyCheck         *time.Timer // that check; guarded by mu, holds one asyncWork token
 	events                     chan GraphChangeEvent
 	history                    []GraphChangeEvent
 	historyMu                  sync.Mutex
@@ -236,6 +241,11 @@ type Watcher struct {
 	mu                     sync.Mutex
 	stopping               bool
 	asyncWork              sync.WaitGroup
+	stopCtx                context.Context
+	cancelStop             context.CancelFunc
+	treeReindex            func(context.Context) (*IndexResult, error)
+	readAhead              pointReadAhead
+	catchupDrain           // finishes parked catch-ups (watcher_catchup.go)
 	// patchMu serialises per-path patchGraph invocations so the
 	// post-patch reach rebuild (which scans every Node.Meta) cannot
 	// race with another debounced patch's IndexFile / EvictFile /
@@ -721,7 +731,10 @@ func NewWatcher(idx *Indexer, cfg config.WatchConfig, logger *zap.Logger) (*Watc
 		patterns = excludes.Builtin
 	}
 
+	stopCtx, cancelStop := context.WithCancel(context.Background())
 	return &Watcher{
+		stopCtx:           stopCtx,
+		cancelStop:        cancelStop,
 		indexer:           idx,
 		config:            cfg,
 		excludes:          excludes.NewWithIncludes(patterns, cfg.Include),
@@ -1111,7 +1124,13 @@ func (w *Watcher) startNativeAttempt(
 func (w *Watcher) Start(paths []string) (retErr error) {
 	loopLaunched := false
 	defer func() {
-		if retErr == nil || loopLaunched {
+		if retErr == nil {
+			if idx := w.currentMutationIndexer(); idx != nil && idx.unreadAfterStop.Load() {
+				w.triggerFullTreeReconcile("unread-after-stop", true)
+			}
+			return
+		}
+		if loopLaunched {
 			return
 		}
 		if w.startFailureBeforeSignal != nil {
@@ -1121,6 +1140,11 @@ func (w *Watcher) Start(paths []string) (retErr error) {
 	}()
 	if len(paths) == 0 {
 		return errors.New("watcher: no paths to watch")
+	}
+	if idx := w.currentMutationIndexer(); idx != nil {
+		if _, _, _, carried := idx.carriedCatchup(w.newerGenerationQueued); carried {
+			w.armCatchupDrain() // an earlier watcher of this repository stopped first
+		}
 	}
 
 	// WSL2 / slow-mount degradation: on a 9p/drvfs mount (a Windows drive
@@ -1997,7 +2021,7 @@ func (w *Watcher) reconcileInitialReplayEvents(events map[string]fswatcher.Watch
 				continue
 			}
 		}
-		if _, ok := w.indexer.effectiveLanguage(path, nil); !ok && kind != ChangeDeleted && kind != ChangeRenamed {
+		if kind != ChangeDeleted && kind != ChangeRenamed && !w.supportsFile(path) {
 			continue
 		}
 		if _, replay := unchanged[path]; replay {
@@ -2054,7 +2078,7 @@ func (w *Watcher) matchingInitialReplayReceipts(
 		if err != nil || before.IsDir() {
 			continue
 		}
-		if _, supported := w.indexer.effectiveLanguage(path, nil); !supported {
+		if !w.supportsFile(path) {
 			continue
 		}
 		relPath := w.indexer.relKey(path)
@@ -2120,16 +2144,20 @@ func (w *Watcher) matchingInitialReplayReceipts(
 
 // Stop halts the watcher and cleans up resources.
 func (w *Watcher) Stop() error {
-	// Close global admission first. Every point timer and auxiliary reconcile
-	// drainer takes an asyncWork token while holding this same gate, so no Add
-	// can race the Wait below. A timer whose Stop succeeds hands its token back
-	// here; a callback that is already runnable retains ownership until return.
+	// Close global admission first. Every point timer, exclude-policy check
+	// and auxiliary reconcile drainer takes an asyncWork token while holding
+	// this same gate, so no Add can race the Wait below. A timer whose Stop
+	// succeeds hands its token back here; a callback that is already runnable
+	// retains ownership until return.
 	w.mu.Lock()
 	w.stopping = true
 	for _, timer := range w.pending {
 		if timer.Stop() {
 			w.asyncWork.Done()
 		}
+	}
+	if w.excludePolicyCheck != nil && w.excludePolicyCheck.Stop() {
+		w.asyncWork.Done()
 	}
 	w.pending = make(map[string]*time.Timer)
 	w.pendingGeneration = make(map[string]uint64)
@@ -2154,6 +2182,9 @@ func (w *Watcher) Stop() error {
 	w.stormRetryAttempt = 0
 	w.stormMu.Unlock()
 
+	if w.cancelStop != nil {
+		w.cancelStop()
+	}
 	close(w.done)
 
 	// Wait for any background live-watcher promotion goroutine to exit before
@@ -2593,7 +2624,7 @@ func (w *Watcher) triggerFullTreeReconcile(reason string, expected bool) {
 
 	if w.logger != nil {
 		if expected {
-			w.logger.Info("watcher: live watcher promoted — scheduling catch-up reconcile",
+			w.logger.Info("watcher: scheduling catch-up reconcile",
 				zap.String("reason", reason),
 				zap.String("root", w.indexer.rootPath))
 		} else {
@@ -2623,12 +2654,18 @@ func (w *Watcher) triggerFullTreeReconcile(reason string, expected bool) {
 			w.reconcileMu.Unlock()
 
 			var err error
-			if fn != nil {
+			switch {
+			case fn != nil:
 				fn()
-			} else if w.batchReindex != nil {
+			case w.treeReindex != nil:
+				_, err = w.treeReindex(w.stopCtx)
+			case w.batchReindex != nil:
 				_, err = w.batchReindex(nil)
-			} else {
-				_, err = w.indexer.IncrementalReindexPaths(w.indexer.rootPath, nil)
+			default:
+				_, err = w.indexer.reconcileTreeUntil(w.stopCtx)
+			}
+			if errors.Is(err, errReindexStopped) {
+				return
 			}
 			if err != nil && w.logger != nil {
 				w.logger.Warn("watcher: overflow reconcile failed",
@@ -2872,17 +2909,19 @@ func (w *Watcher) handleEvent(event fswatcher.WatchEvent) {
 		}
 	}
 
-	// Only process files with a detectable language — an extension
-	// the registry knows, or an unknown-extension script the shebang
-	// fallback can place.
-	if _, ok := w.indexer.effectiveLanguage(path, nil); !ok {
-		// Still handle remove for previously indexed files.
-		if kind != ChangeDeleted && kind != ChangeRenamed {
-			return
-		}
+	// Removals must still evict previously indexed files.
+	if kind != ChangeDeleted && kind != ChangeRenamed && !w.supportsFile(path) {
+		return
 	}
 
 	w.scheduleNativeEvent(path, kind)
+}
+
+// supportsFile matches the scoped walk after exclusion and confinement checks.
+// Root go.mod and go.work affect the graph even without a language extractor.
+func (w *Watcher) supportsFile(path string) bool {
+	adm := w.indexer.admitUnexcludedWalkFile(path, -1)
+	return adm.admit || adm.manifest
 }
 
 // scheduleNativeEvent holds echoes before storm accounting and rechecks tool
@@ -2945,7 +2984,7 @@ func (w *Watcher) mutationAdmissionPath(ctx context.Context, filePath string) (s
 	if w.isExcluded(absPath) {
 		return "", nil
 	}
-	if _, ok := w.indexer.effectiveLanguage(absPath, nil); !ok {
+	if !w.supportsFile(absPath) {
 		return "", nil
 	}
 	select {
@@ -3124,6 +3163,9 @@ func (w *Watcher) scheduleMutationEntered(path string, kind ChangeKind, record *
 }
 
 func (w *Watcher) scheduleMutationEnteredEvent(path string, kind ChangeKind, record *PublicationPhaseRecord, entered time.Time, tool, native bool) *MutationTicket {
+	// Of any kind: a save that renames a new file into place may arrive as a
+	// creation, a rename or a modification.
+	enqueued := statFileVersion(path)
 	w.mu.Lock()
 	if native && w.holdNativeForToolLocked(path, kind) {
 		w.mu.Unlock()
@@ -3187,7 +3229,7 @@ func (w *Watcher) scheduleMutationEnteredEvent(path string, kind ChangeKind, rec
 		}
 		w.observedMutationGeneration[path] = generation
 	}
-	w.mutationWaiters[path][generation] = mutationWaiter{done: done, ticket: ticket, publication: ticket.PublicationRecord, schedulingEntered: entered, backgroundEligible: backgroundEligible, tool: tool, native: native}
+	w.mutationWaiters[path][generation] = mutationWaiter{done: done, ticket: ticket, publication: ticket.PublicationRecord, schedulingEntered: entered, backgroundEligible: backgroundEligible, tool: tool, native: native, enqueued: enqueued, issued: time.Now()}
 	delay := time.Duration(w.config.DebounceMs) * time.Millisecond
 	if tool {
 		delay = 0
@@ -3420,6 +3462,10 @@ func (w *Watcher) runPointMutationAttempt(path string, kind ChangeKind, generati
 		w.noteMutationSuperseded()
 		supersededRecorded = true
 	}
+	if errors.Is(patchErr, errCatchupDetached) {
+		complete = false // the parked catch-up completes this ticket
+		return
+	}
 	if errors.Is(patchErr, errPatchLandedSuperseded) {
 		patchErr = nil
 	}
@@ -3550,6 +3596,9 @@ func (w *Watcher) completeMutationWaitersObserved(
 	var cleanGen uint64
 	for generation, waiter := range w.mutationWaiters[path] {
 		if generation <= appliedGeneration {
+			if err != nil && waiter.landed && generation < appliedGeneration {
+				continue // a later edit's failure is not this landed one's
+			}
 			if w.finishMutationTierLocked(path, waiter.ticket, err, fanout) && generation > cleanGen {
 				cleanGen = generation
 			}
@@ -4260,6 +4309,68 @@ func (w *Watcher) patchGraphPointAttempt(
 	if !current {
 		return errMutationSuperseded
 	}
+	cold := false
+	if !receiptChecked {
+		// The startup replay patches its files one after another, so a read
+		// for one of them would delay all the others.
+		cold = w.readPointInputs(path)
+	}
+	landing := &catchupLanding{watcher: w, path: path, generation: generation, publication: publication}
+	if cold && !retry {
+		landing.callers = make(chan struct{})
+	}
+	callersRead := landing.callers == nil
+	defer func() {
+		if !callersRead {
+			close(landing.callers)
+		}
+	}()
+	var err error
+	for {
+		err = w.patchGraphPointHold(landing, kind, receiptChecked, retry, tool, fanout)
+		if !errors.Is(err, errCatchupYielded) {
+			break
+		}
+		// The hold gave the lane back between two stages. While this edit is
+		// current its attempt queues again and finishes the rest; once a newer
+		// one waits, the parked catch-up keeps the ticket.
+		if !landing.parked {
+			continue
+		}
+		w.armCatchupDrain()
+		if !callersRead {
+			callersRead = true
+			w.readCallerImports(landing)
+		}
+		landing.idx.catchup.awaitCallerReads(w.done)
+		if !w.generationCurrent(path, generation) {
+			var finished bool
+			if err, finished = w.leaveLanding(landing, fanout); !finished {
+				return errCatchupDetached
+			}
+			break
+		}
+	}
+	if landing.parked && err != nil {
+		if _, _, finished := landing.outcome(); !finished {
+			// The lane refused the next hold. The drain finishes the rest.
+			if left, finished := w.leaveLanding(landing, fanout); finished {
+				err = left
+			}
+		}
+	}
+	// A transient writer-gate deadline keeps the generation live: its existing
+	// receipt and waiters are retried by the watcher without inventing a new
+	// mutation. Every terminal outcome releases the generation normally.
+	if !retryableMutationError(err) {
+		w.finishGeneration(path, generation)
+	}
+	return err
+}
+
+// patchGraphPointHold is one repository-lane hold of a point mutation.
+func (w *Watcher) patchGraphPointHold(landing *catchupLanding, kind ChangeKind, receiptChecked, retry, tool bool, fanout *DerivedFanoutCompleteness) error {
+	path, generation, publication := landing.path, landing.generation, landing.publication
 	var pending symbolChangeNotification
 	// w.indexer carries the stable lane installed when this watcher was
 	// created. Select the registered Indexer only after admission, because an
@@ -4272,24 +4383,28 @@ func (w *Watcher) patchGraphPointAttempt(
 		// repository lane ahead of background work.
 		laneCtx = withInteractiveRepositoryLane(laneCtx)
 	}
-	preparation := &watcherPointPreparation{watcher: w, path: path, kind: kind, generation: generation, receiptChecked: receiptChecked, retry: retry}
+	var preparation *watcherPointPreparation
+	if !landing.parked {
+		preparation = &watcherPointPreparation{watcher: w, path: path, kind: kind, generation: generation, receiptChecked: receiptChecked, retry: retry}
+	}
 	err := w.indexer.coordinateRepositoryMutationPreparedSource(laneCtx, OutputEntryWatcherPatchGraph, preparation, func(observe func(*OutputSourceContent)) error {
 		idx := w.currentMutationIndexer()
 		if idx == nil {
 			return errWatcherIndexerMissing
 		}
-		return w.patchGraphWithReceiptStateRawSource(laneCtx, idx, path, kind, generation, receiptChecked, &pending, fanout, observe, preparation, publication)
+		hold := w.newCatchupHold(landing)
+		if landing.parked {
+			return w.resumeLanding(idx, landing, hold, fanout)
+		}
+		if retry {
+			hold = nil // a retry repairs a failed catch-up and runs it whole
+		}
+		return w.patchGraphWithReceiptStateRawSource(laneCtx, idx, path, kind, generation, receiptChecked, &pending, fanout, observe, preparation, publication, hold)
 	})
 	cancelLane()
 	// User callbacks are deliberately outside the repository lane. Their
 	// payload was copied while the graph mutation still owned the lane.
 	pending.dispatch()
-	// A transient writer-gate deadline keeps the generation live: its existing
-	// receipt and waiters are retried by the watcher without inventing a new
-	// mutation. Every terminal outcome releases the generation normally.
-	if !retryableMutationError(err) {
-		w.finishGeneration(path, generation)
-	}
 	return err
 }
 
@@ -4316,7 +4431,7 @@ func pointMutationClassification(
 // reindexPointPathRaw runs after the caller has acquired the repository lane.
 // MultiWatcher supplies the cross-repository resolver and derived tail; a
 // standalone Watcher falls back to the equivalent single-repository tail.
-func (w *Watcher) reindexPointPathRaw(idx *Indexer, path string, generation uint64, stamps *PublicationStamps, preparation *watcherPointPreparation, observePublication bool) (*IndexResult, error) {
+func (w *Watcher) reindexPointPathRaw(idx *Indexer, path string, generation uint64, stamps *PublicationStamps, preparation *watcherPointPreparation, observePublication bool, hold *catchupHold) (*IndexResult, error) {
 	if w.pointReindexRaw != nil {
 		return w.pointReindexRaw(path, stamps)
 	}
@@ -4326,6 +4441,7 @@ func (w *Watcher) reindexPointPathRaw(idx *Indexer, path string, generation uint
 	mode := w.pointRelationsMode(path, generation, stamps)
 	mode.traceDerivedWAL = os.Getenv("GORTEX_TRACE_PATCH_WAL") == "1"
 	mode.pointPreparation = preparation
+	mode.hold = hold
 	if observePublication {
 		mode.pointPublicationTarget = idx.prefixPath(idx.relKey(path))
 	}
@@ -4348,7 +4464,7 @@ func (w *Watcher) patchGraphWithReceiptStateRawModern(
 	pending *symbolChangeNotification,
 	fanout *DerivedFanoutCompleteness,
 ) error {
-	return w.patchGraphWithReceiptStateRawSource(ctx, idx, path, kind, generation, receiptChecked, pending, fanout, nil, nil, nil)
+	return w.patchGraphWithReceiptStateRawSource(ctx, idx, path, kind, generation, receiptChecked, pending, fanout, nil, nil, nil, nil)
 }
 
 func (w *Watcher) patchGraphWithReceiptStateRawSource(
@@ -4363,6 +4479,7 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 	observe func(*OutputSourceContent),
 	preparation *watcherPointPreparation,
 	publication *pointPublicationAttempt,
+	hold *catchupHold,
 ) error {
 	stamps := PublicationStampsFrom(ctx)
 	if stamps.switchAttemptControl(patchInspection) {
@@ -4370,12 +4487,12 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 		// includes its real unlock, then outer mutation finalization continues.
 		defer stamps.switchAttemptControl(patchAttemptFinalize)
 	}
-	if !w.generationCurrent(path, generation) {
+	if !w.generationCurrent(path, generation) && !w.mutationOverdue(path, generation, hold) {
 		return errMutationSuperseded
 	}
 	w.patchMu.Lock()
 	defer w.patchMu.Unlock()
-	if !w.generationCurrent(path, generation) {
+	if !w.generationCurrent(path, generation) && !w.mutationOverdue(path, generation, hold) {
 		return errMutationSuperseded
 	}
 	stamps.bindWriterGraph(idx.graph)
@@ -4386,12 +4503,19 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 	// A startup replay that already checked a receipt still forces its original
 	// exact path, and a watcher retry re-runs a failed attempt in full.
 	// Otherwise the persisted hash/size/version gate identifies a duplicate;
-	// only its checked source proof may restore the prior witness.
-	if kind == ChangeModified && !receiptChecked && !preparation.isRetry() && !idx.hasPendingResolutionRetry() {
+	// only its checked source proof may restore the prior witness. A created
+	// event qualifies too: a folder copied or checked out just before the index
+	// read it still delivers one per file. A file that is new, or was deleted
+	// since, has no receipt and is indexed below.
+	if (kind == ChangeModified || kind == ChangeCreated) && !receiptChecked && !preparation.isRetry() && !idx.hasPendingResolutionRetry() {
 		duplicate, content := idx.pointDuplicateSourceContent(ctx, path)
 		if duplicate {
 			if observe != nil && content != nil {
 				observe(content)
+			}
+			if hold != nil && idx.joinCarriedCatchup(hold.landing, w.pointRelationsMode(path, generation, nil).onRelations) {
+				// The body is applied, but its relations are still parked.
+				return w.resumeLanding(idx, hold.landing, hold, fanout)
 			}
 			w.markRefusedRelationTiers(path, generation, true)
 			stamps.recordNativeMtimeDuplicate()
@@ -4428,10 +4552,14 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 	observation := beginDerivedFanoutObservation(idx)
 	defer observation.close()
 	stamps.switchAttemptControlAt(patchExecutorControl, markPointPublication(ctx, PublicationPatchExecutionStarted))
-	result, err := w.reindexPointPathRaw(idx, path, generation, PublicationStampsFrom(ctx), preparation, publication != nil && !publication.independent)
+	result, err := w.reindexPointPathRaw(idx, path, generation, PublicationStampsFrom(ctx), preparation, publication != nil && !publication.independent, hold)
 	stamps.switchAttemptControlAt(patchAttemptFinalize, markPointPublication(ctx, PublicationPatchExecutionFinished))
 	observed := observation.close()
-	if result != nil && len(result.FailedFiles) > 0 && (err == nil || errors.Is(err, resolver.ErrReindexWriteRefused)) {
+	if errors.Is(err, errCatchupYielded) {
+		return err // an earlier catch-up used this hold; nothing was applied
+	}
+	overtaken := result != nil && result.bodyOvertaken
+	if result != nil && !overtaken && len(result.FailedFiles) > 0 && (err == nil || errors.Is(err, resolver.ErrReindexWriteRefused)) {
 		return fmt.Errorf("watcher: exact-path reindex failed for %s", strings.Join(result.FailedFiles, ", "))
 	}
 	if err != nil {
@@ -4443,7 +4571,7 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 		return err
 	}
 	if fanout != nil {
-		*fanout = observed
+		*fanout = mergeDerivedFanout(result.fanoutOfCatchup(), observed)
 	}
 	// A newer generation can be scheduled while the reindex runs — FSEvents
 	// reports a single save as several notifications, and the wider the patch
@@ -4459,16 +4587,23 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 	if result == nil {
 		return errors.New("watcher: exact-path reindex returned no result")
 	}
-	if len(result.FailedFiles) > 0 {
+	if len(result.FailedFiles) > 0 && !overtaken {
 		return fmt.Errorf("watcher: exact-path reindex failed for %s", strings.Join(result.FailedFiles, ", "))
 	}
 	// A second absent-file notification reaches a graph with neither source
 	// rows nor sidecar ownership. It is an identity duplicate, not a deletion.
 	if result.StaleFileCount == 0 && result.DeletedFileCount == 0 {
+		if result.catchupParked {
+			return errCatchupYielded
+		}
 		return nil
 	}
 
-	ev := w.capturePointFileChange(idx, path, kind, before, result.DerivedInvalidation, start, pending)
+	var parked *catchupLanding
+	if result.catchupParked {
+		parked = hold.landing
+	}
+	ev := w.capturePointFileChange(idx, path, kind, before, result.DerivedInvalidation, start, pending, parked)
 	w.publishGraphChange(ev)
 	if w.logger != nil {
 		if laps, observed := PublicationStampsFrom(ctx).snapshotPatchLog(); observed {
@@ -4492,13 +4627,24 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 				zap.Inline(patchWriteLog{split: idx.writeCounterMark().Since(writes), derived: result.derivedWAL}))
 		}
 	}
-	if superseded {
+	if superseded || result.catchupParked || overtaken {
 		// Every core write of the patch landed before the newer generation
 		// overtook it: its files' core-write windows close, as a completed
 		// body's do, though nothing accepts this receipt.
 		if journal := idx.contractCoreInputs; journal != nil {
 			journal.settle()
 			journal.written()
+		}
+		if overtaken {
+			// The newer edit's own read covers this ticket.
+			w.armCatchupDrain()
+			return errMutationSuperseded
+		}
+		if result.catchupParked {
+			if publication != nil {
+				publication.publishedChange = result.pointPublicationCommitted
+			}
+			return errCatchupYielded
 		}
 		return errPatchLandedSuperseded
 	}
@@ -4530,7 +4676,7 @@ func capturePointFileBefore(idx *Indexer, path string, kind ChangeKind) pointFil
 	}
 }
 
-func (w *Watcher) capturePointFileChange(idx *Indexer, path string, kind ChangeKind, before pointFileBefore, plan DerivedInvalidationPlan, start time.Time, pending *symbolChangeNotification) GraphChangeEvent {
+func (w *Watcher) capturePointFileChange(idx *Indexer, path string, kind ChangeKind, before pointFileBefore, plan DerivedInvalidationPlan, start time.Time, pending *symbolChangeNotification, parked *catchupLanding) GraphChangeEvent {
 	freshNodes := idx.graph.GetFileNodes(before.graphKey)
 	freshFingerprint := storedExtractionGraphFingerprints(freshNodes)
 	classification := pointMutationClassification(kind, plan, before.fingerprint, freshFingerprint)
@@ -4565,16 +4711,27 @@ func (w *Watcher) capturePointFileChange(idx *Indexer, path string, kind ChangeK
 			} else {
 				ev.EdgesRemoved = before.edges.incident - freshEdges.incident
 			}
-			incomingBefore, incomingAfter := incomingRegressionForSurvivors(before.edges.incoming, freshEdges.incoming, freshNodes)
-			w.guardResolvedEdgeRegression(
-				path,
-				before.nodes,
-				len(freshNodes),
-				before.edges.resolvedOutgoing,
-				freshEdges.resolvedOutgoing,
-				incomingBefore,
-				incomingAfter,
-			)
+			guard := func(nodes []*graph.Node, edges pointFileEdges) {
+				incomingBefore, incomingAfter := incomingRegressionForSurvivors(before.edges.incoming, edges.incoming, nodes)
+				w.guardResolvedEdgeRegression(
+					path,
+					before.nodes,
+					len(nodes),
+					before.edges.resolvedOutgoing,
+					edges.resolvedOutgoing,
+					incomingBefore,
+					incomingAfter,
+				)
+			}
+			if parked == nil {
+				guard(freshNodes, freshEdges)
+			} else {
+				// Nothing resolved the fresh edges yet.
+				parked.guard = func() {
+					nodes := idx.graph.GetFileNodes(before.graphKey)
+					guard(nodes, countPointFileEdges(idx.graph, nodes, true))
+				}
+			}
 		}
 		if classification == "inert" {
 			w.captureSymbolChange(pending, before.callbackPath, before.symbols, before.symbols)
@@ -5001,6 +5158,58 @@ func (w *Watcher) perFolderIgnores() *excludes.Hierarchical {
 		root = w.indexer.rootPath
 	}
 	return idx.perFolderIgnores(root)
+}
+
+// excludePolicyReuse is how long the backend filter reuses one check of the
+// exclude policy. A check stats every ignore file of the chain, which costs
+// more than matching the path.
+const excludePolicyReuse = 50 * time.Millisecond
+
+// recentExcludeMatcher is currentExcludeMatcher for the backend filter, which
+// runs on every raw event, those below ignored trees too. The first event
+// checks the policy, and the events of the next excludePolicyReuse reuse the
+// result.
+//
+// A policy change in that window cannot hide a file for good: every reuse is
+// followed by the scheduled check, without waiting for another event. It
+// finds the change and starts the full reconcile, which reads the tree after
+// the change.
+func (w *Watcher) recentExcludeMatcher() *excludes.Matcher {
+	if w.currentExcludePatterns == nil {
+		return w.excludes
+	}
+	w.excludePolicyMu.Lock()
+	if w.excludePolicyReused {
+		m := w.excludePolicyMatcher
+		w.excludePolicyMu.Unlock()
+		return m
+	}
+	w.excludePolicyMu.Unlock()
+
+	m := w.currentExcludeMatcher()
+	w.excludePolicyMu.Lock()
+	schedule := !w.excludePolicyReused
+	w.excludePolicyReused = true
+	w.excludePolicyMu.Unlock()
+	if schedule {
+		w.mu.Lock()
+		if !w.stopping {
+			w.asyncWork.Add(1)
+			w.excludePolicyCheck = time.AfterFunc(excludePolicyReuse, w.recheckExcludePolicy)
+		}
+		w.mu.Unlock()
+	}
+	return m
+}
+
+// recheckExcludePolicy ends a reuse window. It ends the window before the
+// check, so an event that reused the old result is always checked after.
+func (w *Watcher) recheckExcludePolicy() {
+	defer w.asyncWork.Done()
+	w.excludePolicyMu.Lock()
+	w.excludePolicyReused = false
+	w.excludePolicyMu.Unlock()
+	w.currentExcludeMatcher()
 }
 
 // currentExcludeMatcher refreshes only when ConfigManager's immutable merged

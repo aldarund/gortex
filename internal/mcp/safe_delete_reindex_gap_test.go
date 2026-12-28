@@ -23,6 +23,7 @@ import (
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/search"
 )
 
@@ -101,11 +102,6 @@ func newCrossRepoReindexGapFixture(t *testing.T) *reindexGapFixture {
 	return f
 }
 
-func writeGapFile(t *testing.T, path, body string) {
-	t.Helper()
-	require.NoError(t, os.WriteFile(path, []byte(body), 0o644))
-}
-
 func (f *reindexGapFixture) hold(t *testing.T) {
 	f.entered, f.release, f.stuck = make(chan struct{}, 1), make(chan struct{}), make(chan struct{})
 	t.Cleanup(indexer.SetStructuralReplaceHookForTest(func(writer string, paths []string) {
@@ -122,7 +118,7 @@ func (f *reindexGapFixture) hold(t *testing.T) {
 
 // saveCaller is an external save of b.go (one more function; the call to
 // Target stays), re-indexed in the background with no MCP receipt. It returns
-// once the re-index holds b.go evicted, and a channel closed when it finishes.
+// once the re-index is held in b.go's window, and a channel closed when it finishes.
 func (f *reindexGapFixture) saveCaller(t *testing.T) <-chan struct{} {
 	t.Helper()
 	n := f.saves.Add(1)
@@ -184,8 +180,8 @@ func (f *reindexGapFixture) targetOnDisk(t *testing.T) bool {
 	return strings.Contains(string(raw), "func Target(")
 }
 
-// Given an external save whose re-index holds b.go, the only caller file,
-// between its eviction and its re-add, when Target is deleted for real, then
+// Given an external save whose re-index of b.go, the only caller file, is held
+// in its replace window, when Target is deleted for real, then
 // nothing is deleted and the answer is a typed retriable refusal; a dry run in
 // the same window still answers its preview. After the window the delete
 // sees the reference. The cross-repository case is the daemon's shape, where
@@ -450,4 +446,137 @@ func TestSafeDeleteRefusesDuringAWholeRepositoryReindex(t *testing.T) {
 		t.Fatal("the repository re-index did not finish")
 	}
 	assert.Equal(t, "rejected_has_references", f.delete(t, false)["status"])
+}
+
+func TestRenameMoveAndInlineRefuseDuringAWholeRepositoryReindex(t *testing.T) {
+	f := newCrossRepoReindexGapFixture(t)
+	f.s.engine = query.NewEngine(f.s.graph)
+	release := make(chan struct{})
+	entered := f.holdWriter(t, "repository", "repo-b", release)
+	t.Cleanup(func() { releaseOnce(release) })
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.s.multiIndexer.IndexRepo("repo-b")
+		done <- err
+	}()
+	awaitGap(t, entered, "the repository re-index evicting repo-b")
+
+	moved := filepath.Join(filepath.Dir(f.a), "sub", "moved.go")
+	run := func(handler func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error), args map[string]any) map[string]any {
+		t.Helper()
+		req := mcp.CallToolRequest{}
+		req.Params.Arguments = args
+		type reply struct {
+			res *mcp.CallToolResult
+			err error
+		}
+		replies := make(chan reply, 1)
+		go func() {
+			res, err := handler(t.Context(), req)
+			replies <- reply{res, err}
+		}()
+		select {
+		case r := <-replies:
+			require.NoError(t, r.err)
+			text, ok := singleTextContent(r.res)
+			require.True(t, ok)
+			var body map[string]any
+			require.NoError(t, json.Unmarshal([]byte(text), &body), text)
+			return body
+		case <-time.After(reindexGapBound):
+			f.stuckOnce.Do(func() { close(f.stuck) })
+			<-replies
+			t.Fatalf("%v blocked behind the held re-index", args)
+			return nil
+		}
+	}
+	rename := map[string]any{"id": f.target, "new_name": "Renamed"}
+	for name, out := range map[string]map[string]any{
+		"rename": run(f.s.handleRenameSymbol, rename),
+		"move":   run(f.s.handleMoveSymbol, map[string]any{"id": f.target, "target_file": moved, "target_package": "sub"}),
+		"inline": run(f.s.handleInlineSymbol, map[string]any{"id": f.target}),
+	} {
+		data, _ := out["data"].(map[string]any)
+		assert.Equal(t, "reindex_in_flight", data["reason"], "%s: %v", name, out)
+		assert.Equal(t, []any{"repo-b"}, data["repositories"], name)
+	}
+	assert.True(t, f.targetOnDisk(t), "no file changed")
+	assert.NoFileExists(t, moved)
+
+	releaseOnce(release)
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(reindexGapBound):
+		t.Fatal("the repository re-index did not finish")
+	}
+	assert.Equal(t, "applied", run(f.s.handleRenameSymbol, rename)["status"])
+	for path, want := range map[string]string{f.a: "func Renamed()", f.b: "a.Renamed()"} {
+		raw, err := os.ReadFile(path)
+		require.NoError(t, err)
+		assert.Contains(t, string(raw), want, path)
+	}
+}
+
+func TestRenameMoveAndInlineRefuseWhileACallerIsParkedForRebind(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		newFixture func(*testing.T) *reindexGapFixture
+		restart    bool
+	}{
+		{"single repository", newReindexGapFixture, false},
+		{"cross repository", newCrossRepoReindexGapFixture, false},
+		{"single repository, after a restart", newReindexGapFixture, true},
+		{"cross repository, after a restart", newCrossRepoReindexGapFixture, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := tc.newFixture(t)
+			f.s.engine = query.NewEngine(f.s.graph)
+			owner := f.s.indexer
+			if f.s.multiIndexer != nil {
+				owner = f.s.multiIndexer.GetIndexer("repo-a")
+			}
+			release := make(chan struct{})
+			entered := f.holdWriter(t, "resolverCatchup", "a.go", release)
+			t.Cleanup(func() { releaseOnce(release) })
+			writeGapFile(t, f.a, "package a\n\nfunc Target() any { return 1 }\n")
+			done := make(chan error, 1)
+			go func() {
+				_, err := owner.IncrementalReindexPaths(filepath.Dir(f.a), []string{f.a})
+				done <- err
+			}()
+			awaitGap(t, entered, "the deferred catch-up of a.go")
+			if tc.restart {
+				indexer.ForgetParkedReferencesForTest(f.s.graph)
+			}
+
+			moved := filepath.Join(filepath.Dir(f.a), "sub", "moved.go")
+			for name, call := range map[string]struct {
+				handler func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error)
+				args    map[string]any
+			}{
+				"rename": {f.s.handleRenameSymbol, map[string]any{"id": f.target, "new_name": "Renamed"}},
+				"move":   {f.s.handleMoveSymbol, map[string]any{"id": f.target, "target_file": moved, "target_package": "sub"}},
+				"inline": {f.s.handleInlineSymbol, map[string]any{"id": f.target}},
+			} {
+				text := f.call(t, call.handler, call.args)
+				assert.Contains(t, text, `"error_code":"file_view_pending"`, name)
+				assert.Contains(t, text, `"reason":"references_pending_rebind"`, name)
+				assert.Contains(t, text, `"parked_count":1`, name)
+			}
+			assert.True(t, f.targetOnDisk(t), "no file changed")
+			assert.NoFileExists(t, moved)
+			raw, err := os.ReadFile(f.b)
+			require.NoError(t, err)
+			assert.Equal(t, f.callerBody, string(raw))
+
+			releaseOnce(release)
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(reindexGapBound):
+				t.Fatal("the batch did not finish")
+			}
+		})
+	}
 }

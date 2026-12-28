@@ -39,11 +39,14 @@ func newFixture(t *testing.T) *fixture {
 	f.pkg("helperconsumer", "func Value()int{return 42}", "TestHelperConsumer")
 	f.write("helperconsumer/helper_test.go", "package helperconsumer\nimport(\"testing\";\"example.org/helper\")\nfunc TestHelperImport(t *testing.T){if helper.Value()!=42{t.Fatal(\"bad\")}}\n")
 	f.pkg("internal/mcp", "import \"example.org/fixture/leaf\"\nfunc Value()int{return leaf.Value()}", "TestMCP")
+	// Every shard of a split package needs a test: two for mcp, four for the indexer.
+	f.write("internal/mcp/other_test.go", "package mcp\nimport \"testing\"\nfunc TestOtherMCP(t *testing.T){}\n")
 	f.pkg("internal/indexer", "func Value()int{return 42}", "TestIndexer")
-	f.write("internal/indexer/other_test.go", "package indexer\nimport \"testing\"\nfunc TestOtherIndexer(t *testing.T){}\nfunc TestWatchFixture(t *testing.T){}\n")
+	f.write("internal/indexer/other_test.go", "package indexer\nimport \"testing\"\nfunc TestOtherIndexer(t *testing.T){}\nfunc TestLastIndexer(t *testing.T){}\nfunc TestWatchFixture(t *testing.T){}\n")
 	f.pkg("internal/graph", "func Value() int { return 42 }", "TestGraphAudit")
 	f.pkg("internal/daemon", "func Value() int { return 42 }", "TestLogAudit")
 	f.pkg("internal/graph/store_sqlite", "func Value()int{return 42}", "TestStore")
+	f.pkg("internal/semantic/tstypes", "func Value()int{return 42}", "TestTSTypes")
 	f.git("init", "-q", "-b", "main")
 	f.base = f.commit()
 	return f
@@ -170,7 +173,8 @@ func TestSelectionReverseImportsTestsRacePlatformsAndReplaceBridge(t *testing.T)
 		}
 	}
 	// mcp and rest on Linux and Windows; the change is not macOS-sensitive.
-	if len(m.Matrix.Include) != 4 || len(macOSRows(m)) != 0 {
+	// Two mcp shards and rest, on Linux and Windows.
+	if len(m.Matrix.Include) != 6 || len(macOSRows(m)) != 0 {
 		t.Fatalf("matrix = %v", m.Matrix)
 	}
 	if f.read("go.mod") != original {
@@ -463,7 +467,7 @@ func TestSelectionTestOwnersNeverBlockProductionPropagation(t *testing.T) {
 		if got := m.Packages[target]; !slices.Equal(got, want) {
 			t.Fatalf("%s: multiple test owners %v, want %v", target, got, want)
 		}
-		for _, partition := range []string{"indexer:1/2", "indexer:2/2"} {
+		for _, partition := range []string{"indexer:1/4", "indexer:2/4", "indexer:3/4", "indexer:4/4"} {
 			if !slices.Contains(m.Matrix.Include, MatrixRow{target, partition}) {
 				t.Fatalf("missing %s %s: %v", target, partition, m.Matrix.Include)
 			}
@@ -564,10 +568,9 @@ func TestSelectionResourcesDependenciesAndCIAlwaysFull(t *testing.T) {
 			}
 			f.write(path, text)
 			m := f.plan(f.commit())
-			// Module files, workflows and the CI planner can change macOS
-			// behavior; other full-suite fallbacks leave macOS out.
-			macOS := macOSPathRule(path) != ""
-			if m.Mode != "full" || !strings.Contains(m.Reason, path) || len(m.Matrix.Include) != fullRows(t, macOS) || m.MacOS.Selected != macOS {
+			// A full-suite fallback on a pull request still leaves macOS out
+			// unless the PR asks for it.
+			if m.Mode != "full" || !strings.Contains(m.Reason, path) || len(m.Matrix.Include) != fullRows(t, false) || m.MacOS.Selected {
 				t.Fatalf("fallback %s %s, macOS %+v", m.Mode, m.Reason, m.MacOS)
 			}
 		})
@@ -607,8 +610,7 @@ func TestSelectionNestedCgoGeneratedAndUnsupportedInputs(t *testing.T) {
 			f.git("reset", "--hard", f.base)
 			f.write(path, text)
 			m := f.plan(f.commit())
-			macOS := path == "leaf/cgo.go"
-			if m.Mode != "full" || len(m.Matrix.Include) != fullRows(t, macOS) || m.MacOS.Selected != macOS {
+			if m.Mode != "full" || len(m.Matrix.Include) != fullRows(t, false) || m.MacOS.Selected {
 				t.Fatalf("unsafe input optimized: %s, macOS %+v", m.Reason, m.MacOS)
 			}
 		})
@@ -660,12 +662,15 @@ func TestSelectionMainManualOverridesDependabotAndExplicitEmpty(t *testing.T) {
 		event.Base = f.base
 		event.Head = head
 		m, err := f.planner.Plan(t.Context(), event)
-		// A plain push is full without the deep-only macOS race job.
-		want, deep := fullRows(t, true), event.Name != "push"
+		// A plain push is full without the deep-only macOS race job. A
+		// Dependabot PR is full but, like any PR without a label, has no
+		// macOS rows.
+		macOS := event.Author != "dependabot[bot]"
+		want, deep := fullRows(t, macOS), event.Name != "push"
 		if !deep {
 			want--
 		}
-		if err != nil || m.Mode != "full" || m.Deep != deep || !m.MacOS.Selected || len(m.Matrix.Include) != want {
+		if err != nil || m.Mode != "full" || m.Deep != deep || m.MacOS.Selected != macOS || len(m.Matrix.Include) != want {
 			t.Fatalf("override %+v: %+v %v", event, m, err)
 		}
 		if (m.Benchmark.Action == "run") != (event.Name == "pull_request") || !m.ValidBenchmark() {

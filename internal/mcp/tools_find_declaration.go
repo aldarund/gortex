@@ -82,7 +82,7 @@ func (s *Server) handleFindDeclaration(ctx context.Context, req mcp.CallToolRequ
 	// use sites, the scan count and the truncation signal never depend on a
 	// withheld value (see redactTextMatches).
 	matches, scanned, refusal := searchRedactedTextMatches(limit, func(n int) ([]trigram.Match, *mcp.CallToolResult) {
-		found, err := s.findUseSiteMatches(useSite, isRegex, pathPrefix, n)
+		found, err := s.findUseSiteMatches(ctx, useSite, isRegex, pathPrefix, n)
 		if err != nil {
 			return nil, mcp.NewToolResultError("find_declaration: " + err.Error())
 		}
@@ -90,6 +90,9 @@ func (s *Server) handleFindDeclaration(ctx context.Context, req mcp.CallToolRequ
 	}, func(found []trigram.Match) ([]trigram.Match, int) {
 		return s.redactTextMatches(ctx, found, useSite, isRegex, nil)
 	})
+	if err := ctx.Err(); err != nil {
+		return nil, err // the scan stopped early, so its matches are not the whole answer
+	}
 	if refusal != nil {
 		return refusal, nil
 	}
@@ -170,16 +173,16 @@ const findDeclTruncationNote = "the use-site scan stopped at `limit`, so `use_si
 // tracked per-repo Indexer — the singleton s.indexer has no rootPath
 // in that mode, so its trigram index is empty and a direct call
 // returns no matches.
-func (s *Server) findUseSiteMatches(useSite string, isRegex bool, pathPrefix string, limit int) ([]trigram.Match, error) {
+func (s *Server) findUseSiteMatches(ctx context.Context, useSite string, isRegex bool, pathPrefix string, limit int) ([]trigram.Match, error) {
 	if isRegex {
 		var (
 			matches []trigram.Match
 			err     error
 		)
 		if s.multiIndexer != nil {
-			matches, err = s.multiIndexer.GrepRegexp(useSite, pathPrefix, limit)
+			matches, err = s.multiIndexer.GrepRegexp(ctx, useSite, pathPrefix, limit)
 		} else if s.indexer != nil {
-			matches, err = s.indexer.GrepRegexp(useSite, pathPrefix, limit)
+			matches, err = s.indexer.GrepRegexp(ctx, useSite, pathPrefix, limit)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("invalid regex: %v", err)
@@ -188,9 +191,9 @@ func (s *Server) findUseSiteMatches(useSite string, isRegex bool, pathPrefix str
 	}
 	var raw []trigram.Match
 	if s.multiIndexer != nil {
-		raw = s.multiIndexer.GrepText(useSite, 0)
+		raw = s.multiIndexer.GrepText(ctx, useSite, 0)
 	} else if s.indexer != nil {
-		raw = s.indexer.GrepText(useSite, 0)
+		raw = s.indexer.GrepText(ctx, useSite, 0)
 	}
 	var matches []trigram.Match
 	for _, m := range raw {
@@ -279,10 +282,12 @@ func buildDeclFileIndex(eng *query.Engine, finder graph.NodesInFilesByKindFinder
 // pick the resolve-kind edge whose Line equals the match line — its To
 // is the declaration. Fallback: extract the called identifier from the
 // match text and resolve it by name.
+// Both paths rank their candidates, so the answer does not depend on the
+// order the store returns them in.
 func resolveUseSiteDecl(eng *query.Engine, fileIdx map[string]*fileSymbolIndex, m trigram.Match) string {
 	if idx := fileIdx[m.Path]; idx != nil {
 		if enclosingID, _ := idx.find(m.Line); enclosingID != "" {
-			best := ""
+			var calls, others []*graph.Edge
 			for _, e := range eng.GetOutEdges(enclosingID) {
 				if e.Line != m.Line || !declResolveKinds[e.Kind] {
 					continue
@@ -290,15 +295,33 @@ func resolveUseSiteDecl(eng *query.Engine, fileIdx map[string]*fileSymbolIndex, 
 				if graph.IsUnresolvedTarget(e.To) || strings.HasPrefix(e.To, "external::") {
 					continue
 				}
-				// Prefer a call edge over a plain reference when the
-				// same line carries both (a call line also references
-				// the receiver type).
-				if best == "" || e.Kind == graph.EdgeCalls {
-					best = e.To
+				if e.Kind == graph.EdgeCalls {
+					calls = append(calls, e)
+				} else {
+					others = append(others, e)
 				}
 			}
-			if best != "" {
-				return best
+			// Prefer a call edge over a plain reference when the same line
+			// carries both (a call line also references the receiver type).
+			candidates := calls
+			if len(candidates) == 0 {
+				candidates = others
+			}
+			if len(candidates) > 0 {
+				// The store's row order can change with a save, so rank the
+				// candidates before taking one.
+				query.SortEdgesForPage(candidates)
+				if len(candidates) > 1 {
+					// On a line like a(b()), prefer the call the text names.
+					if ident := identifierBeforeParen(m.Text); ident != "" {
+						for _, e := range candidates {
+							if n := eng.GetSymbol(e.To); n != nil && n.Name == ident {
+								return e.To
+							}
+						}
+					}
+				}
+				return candidates[0].To
 			}
 		}
 	}
@@ -308,13 +331,17 @@ func resolveUseSiteDecl(eng *query.Engine, fileIdx map[string]*fileSymbolIndex, 
 	if ident == "" {
 		return ""
 	}
+	// The smallest ID wins, so stored order does not decide here either.
+	best := ""
 	for _, n := range eng.FindSymbols(ident) {
 		switch n.Kind {
 		case graph.KindFunction, graph.KindMethod, graph.KindType, graph.KindInterface, graph.KindVariable:
-			return n.ID
+			if best == "" || n.ID < best {
+				best = n.ID
+			}
 		}
 	}
-	return ""
+	return best
 }
 
 // identifierBeforeParen extracts a call-target identifier from a line —

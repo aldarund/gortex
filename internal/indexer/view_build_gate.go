@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -76,7 +77,8 @@ type viewBuildWaiter struct {
 	revoked      bool
 	// demand and promotionRequested are guarded by the gate mutex.
 	demand             <-chan struct{}
-	promotionRequested bool
+	promotionRequested string
+	attempt            *buildAttempt
 	// rank reports when the waiter's newest demand arrived (Unix
 	// nanoseconds; 0 for none); nil for a waiter that ranks by arrival only.
 	rank func() int64
@@ -117,7 +119,8 @@ type ViewBuildGateStats struct {
 
 	// ActiveSince is when the active build was granted the lane (zero when
 	// idle), and Holder what it declared itself to be (NoteHolder); an active
-	// lane with no Holder is held by a builder that declares nothing.
+	// lane with no Holder is held by a builder that declares nothing. While no
+	// build is active, Holder is the one the lane is kept for (keepLaneFor).
 	ActiveSince time.Time
 	Holder      *ViewBuildLaneHolder
 }
@@ -150,6 +153,9 @@ type ViewBuildGate struct {
 	mu sync.Mutex
 	// importPreparation bounds unpublished one-file work outside the lane.
 	importPreparation chan struct{}
+	// commitPass bounds the first parts of commit builds outside the lane. A
+	// large import has its own place, so neither waits for the other.
+	commitPass chan struct{}
 
 	open   bool
 	opened chan struct{}
@@ -201,9 +207,20 @@ type ViewBuildGate struct {
 	totalWait   time.Duration
 	maxWait     time.Duration
 
+	// repairsRest is when the next type-check repair may start, whichever
+	// checkout asks for it (checkout_typecheck_repair.go).
+	repairsRest time.Time
+
 	// activeSince and holder describe the active build (Stats).
 	activeSince time.Time
 	holder      *ViewBuildLaneHolder
+	// commitLayers are the commit layer builds running or waiting for the lane
+	// (NoteCommitLayer).
+	commitLayers map[*commitLayerNote]struct{}
+	// keptFor is the build the lane is kept for until its finished layers are in
+	// use (keepLaneFor), and keptHolder what it declared itself to be.
+	keptFor    *buildAttempt
+	keptHolder *ViewBuildLaneHolder
 
 	// activePriority is the priority the active build was granted at.
 	// yield is the cooperative-preemption channel a background holder armed
@@ -220,12 +237,18 @@ type ViewBuildGate struct {
 	// holder completes at least one unit before it can be asked to yield.
 	activeStarved     bool
 	starvedArmSkipped bool
+
+	nextAttempt   uint64
+	activeAttempt *buildAttempt
+	recent        [recentBuildLimit]*buildAttempt
+	recentNext    int
 }
 
 // maxViewBuildYields bounds how many times one piece of background work may
 // give the lane up to interactive demand. Past it, NoteYieldable arms
 // nothing and the work runs to completion, so sustained interactive load
-// cannot livelock a background build that must eventually publish.
+// cannot livelock a background build that must eventually publish. A commit
+// layer build past it finishes one part per turn (armBackgroundLaneYield).
 const maxViewBuildYields = 3
 
 func (g *ViewBuildGate) IsOpen() bool {
@@ -330,7 +353,7 @@ func (g *ViewBuildGate) AcquirePromotable(ctx context.Context, priority ViewBuil
 // order is arrival. rank must not block or take a lock that is held while
 // calling into the gate.
 func (g *ViewBuildGate) AcquireRanked(ctx context.Context, priority ViewBuildPriority, demand <-chan struct{}, rank func() int64) (func(), error) {
-	return g.acquireRanked(ctx, priority, demand, rank, nil, "", false)
+	return g.acquireRanked(ctx, priority, demand, rank, nil, "", false, false)
 }
 
 // AcquireForFamily is Acquire for a build that belongs to a repository family.
@@ -344,7 +367,7 @@ func (g *ViewBuildGate) AcquireForFamily(ctx context.Context, priority ViewBuild
 
 // AcquireRankedForFamily is AcquireRanked with a family eligibility bypass.
 func (g *ViewBuildGate) AcquireRankedForFamily(ctx context.Context, priority ViewBuildPriority, demand <-chan struct{}, rank func() int64, family string) (func(), error) {
-	return g.acquireRanked(ctx, priority, demand, rank, nil, family, false)
+	return g.acquireRanked(ctx, priority, demand, rank, nil, family, false, false)
 }
 
 // AcquireAdmittedForFamily is AcquireRankedForFamily for a caller that must
@@ -352,16 +375,28 @@ func (g *ViewBuildGate) AcquireRankedForFamily(ctx context.Context, priority Vie
 // family is not eligible now, or when its readiness is revoked while it queues
 // behind another build.
 func (g *ViewBuildGate) AcquireAdmittedForFamily(ctx context.Context, priority ViewBuildPriority, demand <-chan struct{}, rank func() int64, family string) (func(), error) {
-	return g.acquireRanked(ctx, priority, demand, rank, nil, family, true)
+	return g.acquireRanked(ctx, priority, demand, rank, nil, family, true, false)
+}
+
+// errRepairNotAllowed reports that the lane is taken, wanted or resting from
+// the last type-check repair.
+var errRepairNotAllowed = errors.New("indexer: no type-check repair may start now")
+
+// acquireRepair takes the lane for a type-check repair or fails with
+// errRepairNotAllowed. A repair never queues: two checkouts can find the lane
+// free at the same moment, and the second would follow the first without the
+// rest between them.
+func (g *ViewBuildGate) acquireRepair(ctx context.Context, family string) (func(), error) {
+	return g.acquireRanked(ctx, ViewBuildBackground, nil, nil, nil, family, true, true)
 }
 
 // acquireRetirement carries offered-debt age across bounded service turns.
 // It competes within the background queue, never as interactive demand.
 func (g *ViewBuildGate) acquireRetirement(ctx context.Context, debtAge time.Duration) (func(), error) {
-	return g.acquireRanked(ctx, ViewBuildBackground, nil, nil, &debtAge, "", false)
+	return g.acquireRanked(ctx, ViewBuildBackground, nil, nil, &debtAge, "", false, false)
 }
 
-func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPriority, demand <-chan struct{}, rank func() int64, retirementAge *time.Duration, family string, admittedOnly bool) (func(), error) {
+func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPriority, demand <-chan struct{}, rank func() int64, retirementAge *time.Duration, family string, admittedOnly, repair bool) (func(), error) {
 	if g == nil {
 		return func() {}, nil
 	}
@@ -372,7 +407,11 @@ func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPri
 		return nil, err
 	}
 	priority = normalizeViewBuildPriority(priority)
-	promotionRequested := false
+	var attempt *buildAttempt
+	if retirementAge == nil {
+		attempt = attemptFrom(ctx)
+	}
+	promotionRequested := ""
 
 	g.mu.Lock()
 	// Restore the invariant before evaluating the immediate path. Normally all
@@ -383,13 +422,18 @@ func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPri
 	// eligible queued waiter first claim; if the lane is still idle, parked
 	// ineligible waiters cannot run, so they neither consume the idle lane nor
 	// reject this caller at the queue limit. A family-less caller while closed
-	// is ineligible and still queues exactly as before.
+	// is ineligible and still queues exactly as before. The lane can also be
+	// idle because it is kept for another build (keepLaneFor).
 	eligible := g.familyReadyLocked(family)
 	if admittedOnly && !eligible {
 		g.mu.Unlock()
 		return nil, ErrFamilyNotAdmitted
 	}
-	idle := !g.active && eligible
+	if repair && !g.repairAllowedLocked(time.Now()) {
+		g.mu.Unlock()
+		return nil, errRepairNotAllowed
+	}
+	idle := !g.active && eligible && !g.waitsForKeptLocked(attempt)
 	canWait := len(g.interactive) < g.interactiveLimit
 	if priority == ViewBuildBackground {
 		canWait = canWait || len(g.background) < g.backgroundLimit
@@ -397,22 +441,20 @@ func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPri
 	// Leave demand buffered when admission must reject; a caller can retry
 	// without losing the selection which gave the request priority.
 	if idle || canWait {
-		select {
-		case <-demand:
-			promotionRequested = true
-			demand = nil
-		default:
-		}
+		g.identifyLocked(attempt, priority)
+		promotionRequested = takeBuildDemand(demand, attempt)
 	}
 	if idle {
-		if promotionRequested {
-			priority = ViewBuildInteractive
-		}
 		g.active = true
 		g.activeSince, g.holder = time.Now(), nil
+		if promotionRequested != "" && priority == ViewBuildBackground {
+			attempt.promotedLocked(promotionRequested, g.activeSince)
+			priority = ViewBuildInteractive
+		}
+		g.grantedLocked(attempt)
 		g.activePriority, g.yield, g.yieldClosed = priority, nil, false
 		g.activeStarved, g.starvedArmSkipped = false, false
-		g.recordPriorityLocked(priority, retirementAge != nil)
+		g.recordPriorityLocked(attempt, priority, retirementAge != nil)
 		g.recordAdmittedLocked(priority)
 		g.mu.Unlock()
 		return g.releaseFunc(), nil
@@ -422,12 +464,13 @@ func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPri
 		return nil, err
 	}
 
-	if promotionRequested && priority == ViewBuildBackground && len(g.interactive) < g.interactiveLimit {
+	if promotionRequested != "" && priority == ViewBuildBackground && len(g.interactive) < g.interactiveLimit {
+		attempt.promotedLocked(promotionRequested, time.Now())
 		priority = ViewBuildInteractive
 	}
 	if priority == ViewBuildInteractive {
 		demand = nil
-		promotionRequested = false
+		promotionRequested = ""
 	}
 
 	limit, queued := g.backgroundLimit, len(g.background)
@@ -455,6 +498,7 @@ func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPri
 		waiter.backgroundAgeCredit = max(0, min(*retirementAge, g.backgroundStarvation))
 		g.retirementQueued++
 	}
+	waiter.attempt = attempt
 	if priority == ViewBuildInteractive {
 		g.interactive = append(g.interactive, waiter)
 		if len(g.interactive) > g.interactiveHighWater {
@@ -463,7 +507,7 @@ func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPri
 		g.requestYieldLocked()
 	} else {
 		g.background = append(g.background, waiter)
-		if waiter.demand != nil || waiter.promotionRequested {
+		if waiter.promotable() {
 			g.promotableQueued++
 		}
 		if len(g.background) > g.backgroundHighWater {
@@ -522,6 +566,7 @@ func (g *ViewBuildGate) release() {
 		return
 	}
 	g.active = false
+	g.activeAttempt = nil
 	g.activeSince, g.holder = time.Time{}, nil
 	g.yield, g.yieldClosed = nil, false
 	g.activeStarved, g.starvedArmSkipped = false, false
@@ -540,6 +585,8 @@ func (g *ViewBuildGate) NoteHolder(holder ViewBuildLaneHolder) func() {
 	if !g.active {
 		return func() {}
 	}
+	// Maintenance uses the declared priority to recognize edit cycles.
+	// Promotion changes admission order, not the work the caller declared.
 	holder.Since = g.activeSince
 	noted := &holder
 	g.holder = noted
@@ -568,10 +615,8 @@ func (g *ViewBuildGate) NoteHolder(holder ViewBuildLaneHolder) func() {
 //
 // The first call in a tenure granted through the starvation path also arms
 // nothing: the holder completes at least that unit, and the call after its
-// commit point arms as usual. Holders that always pass yields=0 (checkout
-// cycles) are never capped by maxViewBuildYields, so this is what makes a
-// background build progress at least once per starvation period however fast
-// interactive demand arrives.
+// commit point arms as usual. This is what makes a background build progress
+// at least once per starvation period however fast interactive demand arrives.
 func (g *ViewBuildGate) NoteYieldable(yields int) (yield <-chan struct{}, withdraw func()) {
 	if g == nil {
 		return nil, func() {}
@@ -617,6 +662,9 @@ func (g *ViewBuildGate) requestYieldLocked() {
 	if g.eligibleCountLocked(g.interactive) == 0 {
 		return
 	}
+	// Snapshot the demand that triggered the request, not the next grant:
+	// this waiter can cancel or another one can outrank it.
+	g.activeAttempt.requestYieldLocked(g.interactive[g.firstEligibleLocked(g.interactive)])
 	close(g.yield)
 	g.yieldClosed = true
 	g.yieldRequests++
@@ -659,12 +707,13 @@ func (g *ViewBuildGate) grantNextLocked() {
 			g.recordCanceledLocked(waiter.priority)
 			continue
 		}
-		g.recordPriorityLocked(waiter.priority, waiter.retirement)
+		g.recordPriorityLocked(waiter.attempt, waiter.priority, waiter.retirement)
 		g.active = true
 		g.activeSince, g.holder = time.Now(), nil
 		g.activePriority, g.yield, g.yieldClosed = waiter.priority, nil, false
 		g.activeStarved, g.starvedArmSkipped = starved && waiter.priority == ViewBuildBackground, false
 		waiter.granted = true
+		g.grantedLocked(waiter.attempt)
 		g.recordAdmittedLocked(waiter.priority)
 		close(waiter.ready)
 		return
@@ -698,9 +747,12 @@ func (g *ViewBuildGate) takeInteractiveLocked(now time.Time) *viewBuildWaiter {
 }
 
 // eligibleLocked reports whether a queued waiter may be granted the lane: the
-// global latch is open, or the waiter's family has a published committed base.
-// Caller holds g.mu.
+// lane is not kept for another build (keepLaneFor), and the global latch is open
+// or the waiter's family has a published committed base. Caller holds g.mu.
 func (g *ViewBuildGate) eligibleLocked(waiter *viewBuildWaiter) bool {
+	if g.waitsForKeptLocked(waiter.attempt) {
+		return false
+	}
 	if g.open {
 		return true
 	}
@@ -712,10 +764,11 @@ func (g *ViewBuildGate) eligibleLocked(waiter *viewBuildWaiter) bool {
 }
 
 // eligibleCountLocked counts the eligible waiters in a queue. An open latch
-// admits every waiter, so the count is the queue length and the scheduler's
-// fairness order is exactly the original. Caller holds g.mu.
+// admits every waiter unless the lane is kept for a build, so the count is the
+// queue length and the scheduler's fairness order is exactly the original.
+// Caller holds g.mu.
 func (g *ViewBuildGate) eligibleCountLocked(queue []*viewBuildWaiter) int {
-	if g.open {
+	if g.open && g.keptFor == nil {
 		return len(queue)
 	}
 	n := 0
@@ -728,10 +781,10 @@ func (g *ViewBuildGate) eligibleCountLocked(queue []*viewBuildWaiter) int {
 }
 
 // firstEligibleLocked returns the index of the first eligible waiter in a
-// queue (0 when the latch is open). The caller guarantees one exists. Caller
-// holds g.mu.
+// queue (0 when the latch is open and the lane is kept for no build). The caller
+// guarantees one exists. Caller holds g.mu.
 func (g *ViewBuildGate) firstEligibleLocked(queue []*viewBuildWaiter) int {
-	if g.open {
+	if g.open && g.keptFor == nil {
 		return 0
 	}
 	for i, waiter := range queue {
@@ -765,7 +818,7 @@ func (g *ViewBuildGate) nextBackgroundLocked(now time.Time, interactive bool) in
 		return head
 	}
 	for i, w := range g.background {
-		if w.retirement == g.lastBackgroundRetirement {
+		if w.retirement == g.lastBackgroundRetirement || !g.eligibleLocked(w) {
 			continue
 		}
 		if (!interactive && !w.retirement) || starved(i) {
@@ -789,6 +842,19 @@ func (g *ViewBuildGate) takeBackgroundEligibleLocked(i int) *viewBuildWaiter {
 	return waiter
 }
 
+// promoteDemanded looks for demand on the queued builds now. Whoever leaves a
+// demand signal calls it afterwards: a holder that only computes gives the gate
+// no other occasion, and the build asked for would wait until it is done. A lane
+// that is only kept (keepLaneFor) goes to a build that serves an edit now.
+func (g *ViewBuildGate) promoteDemanded() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.grantNextLocked()
+}
+
 // promoteDemandedLocked also samples signals in the granting goroutine, so
 // a release cannot overlook buffered demand merely because the waiting
 // goroutine has not been scheduled yet. Compaction preserves background FIFO;
@@ -799,17 +865,14 @@ func (g *ViewBuildGate) promoteDemandedLocked() {
 	}
 	kept := g.background[:0]
 	for _, waiter := range g.background {
-		if waiter.demand != nil {
-			select {
-			case <-waiter.demand:
-				waiter.demand = nil
-				waiter.promotionRequested = true
-			default:
-			}
+		if waiter.promotionRequested == "" {
+			waiter.promotionRequested = takeBuildDemand(waiter.demand, waiter.attempt)
 		}
-		if waiter.promotionRequested && len(g.interactive) < g.interactiveLimit {
+		if waiter.promotionRequested != "" && len(g.interactive) < g.interactiveLimit {
 			g.promotableQueued--
-			waiter.promotionRequested = false
+			waiter.attempt.promotedLocked(waiter.promotionRequested, time.Now())
+			waiter.demand = nil
+			waiter.promotionRequested = ""
 			waiter.priority = ViewBuildInteractive
 			g.interactive = append(g.interactive, waiter)
 			if len(g.interactive) > g.interactiveHighWater {
@@ -826,7 +889,13 @@ func (g *ViewBuildGate) promoteDemandedLocked() {
 	g.background = kept
 }
 
-func (g *ViewBuildGate) recordPriorityLocked(priority ViewBuildPriority, retirement bool) {
+// recordPriorityLocked counts a turn. A build the lane is kept for only comes back
+// to the one it had: counted again, it would end the burst of interactive builds
+// every time, and a steady stream of them would starve the background queue.
+func (g *ViewBuildGate) recordPriorityLocked(build *buildAttempt, priority ViewBuildPriority, retirement bool) {
+	if build != nil && build == g.keptFor {
+		return
+	}
 	if priority == ViewBuildInteractive {
 		if g.interactiveBurst < maxInteractiveBuildBurst {
 			g.interactiveBurst++
@@ -837,11 +906,31 @@ func (g *ViewBuildGate) recordPriorityLocked(priority ViewBuildPriority, retirem
 	g.lastBackgroundRetirement = retirement
 }
 
+func (w *viewBuildWaiter) promotable() bool {
+	return w.demand != nil || w.attempt != nil && w.attempt.demand != nil || w.promotionRequested != ""
+}
+
+func takeBuildDemand(signal <-chan struct{}, a *buildAttempt) string {
+	if a != nil && a.demand != nil {
+		select {
+		case cause := <-a.demand:
+			return cause
+		default:
+		}
+	}
+	select {
+	case <-signal:
+		return "demand"
+	default:
+		return ""
+	}
+}
+
 func (g *ViewBuildGate) recordDequeuedLocked(waiter *viewBuildWaiter) {
 	if waiter.retirement {
 		g.retirementQueued--
 	}
-	if waiter.priority == ViewBuildBackground && (waiter.demand != nil || waiter.promotionRequested) {
+	if waiter.priority == ViewBuildBackground && waiter.promotable() {
 		g.promotableQueued--
 	}
 	priority := viewBuildPriorityLabel(waiter.priority)
@@ -855,17 +944,19 @@ func (g *ViewBuildGate) recordDequeuedLocked(waiter *viewBuildWaiter) {
 	viewmetrics.Observe(viewmetrics.ViewBuildWaitSeconds, waited, priority)
 }
 
+var (
+	countInteractiveGrant = viewmetrics.BindCounter(viewmetrics.ViewBuildAdmissionTotal, viewmetrics.BuildPriorityInteractive, viewmetrics.BuildAdmissionAdmitted)
+	countBackgroundGrant  = viewmetrics.BindCounter(viewmetrics.ViewBuildAdmissionTotal, viewmetrics.BuildPriorityBackground, viewmetrics.BuildAdmissionAdmitted)
+)
+
 func (g *ViewBuildGate) recordAdmittedLocked(priority ViewBuildPriority) {
 	if priority == ViewBuildInteractive {
 		g.admittedInteractive++
+		countInteractiveGrant()
 	} else {
 		g.admittedBackground++
+		countBackgroundGrant()
 	}
-	viewmetrics.Count(
-		viewmetrics.ViewBuildAdmissionTotal,
-		viewBuildPriorityLabel(priority),
-		viewmetrics.BuildAdmissionAdmitted,
-	)
 }
 
 func (g *ViewBuildGate) recordRejectedLocked(priority ViewBuildPriority) {
@@ -929,12 +1020,29 @@ func (g *ViewBuildGate) retirementDemand() (interactive, background bool) {
 	return len(g.interactive) > 0, len(g.background) > 0
 }
 
+// interactiveWaiting reports an interactive build that waits for the lane and
+// could take it, or could if the lane were not kept (keepLaneFor). NoteYieldable
+// does not ask every background holder to yield to one, so a holder that waits
+// for something else has to look for itself.
+func (g *ViewBuildGate) interactiveWaiting() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.ContainsFunc(g.interactive, func(w *viewBuildWaiter) bool { return g.familyReadyLocked(w.family) })
+}
+
 func (g *ViewBuildGate) Stats() ViewBuildGateStats {
 	if g == nil {
 		return ViewBuildGateStats{Open: true}
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	holder := g.holder
+	if !g.active {
+		holder = g.keptHolder
+	}
 	return ViewBuildGateStats{
 		Open:                 g.open,
 		Active:               g.active,
@@ -954,7 +1062,7 @@ func (g *ViewBuildGate) Stats() ViewBuildGateStats {
 		TotalWait:            g.totalWait,
 		MaxWait:              g.maxWait,
 		ActiveSince:          g.activeSince,
-		Holder:               copyViewBuildLaneHolder(g.holder),
+		Holder:               copyViewBuildLaneHolder(holder),
 		YieldRequests:        g.yieldRequests,
 		YieldRefusals:        g.yieldRefusals,
 	}
@@ -1187,3 +1295,25 @@ var admittedChannel = func() chan struct{} {
 	close(ch)
 	return ch
 }()
+
+// repairAllowed reports whether a type-check repair may start: the lane is free,
+// not kept for another build (keepLaneFor), no commit build is on its way back
+// into it, and the rest after the last repair is over.
+func (g *ViewBuildGate) repairAllowed(now time.Time) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.repairAllowedLocked(now)
+}
+
+func (g *ViewBuildGate) repairAllowedLocked(now time.Time) bool {
+	return !g.active && g.keptFor == nil && len(g.commitPass) == 0 && len(g.interactive) == 0 && len(g.background) == 0 && !now.Before(g.repairsRest)
+}
+
+// restRepairs lets no type-check repair start before until.
+func (g *ViewBuildGate) restRepairs(until time.Time) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if until.After(g.repairsRest) {
+		g.repairsRest = until
+	}
+}

@@ -343,20 +343,58 @@ func splitReadFileTextOutput(t *testing.T, res *mcplib.CallToolResult) (string, 
 	t.Helper()
 	require.False(t, res.IsError, "unexpected error: %s", toolResultText(res))
 	require.Nil(t, res.StructuredContent, "text read_file must not duplicate payload in StructuredContent")
-	require.NotEmpty(t, res.Content)
-	if len(res.Content) > 1 {
-		// On read #6 in a session, maybeAttachMomentumNote appends a one-shot
-		// session note block; no other duplicate payload block may appear.
-		require.Len(t, res.Content, 2)
-		extra, ok := mcplib.AsTextContent(res.Content[1])
-		require.True(t, ok)
-		require.True(t, strings.HasPrefix(extra.Text, "(Session note: "), "unexpected second content block: %q", extra.Text)
-	}
+	require.Len(t, res.Content, 1, "session notes must not be joined to file content")
 	raw, ok := singleTextContent(res)
 	require.True(t, ok)
 	header, body, hasSep := strings.Cut(raw, "\n---\n")
 	require.True(t, hasSep, "text read_file must carry --- separator:\n%s", raw)
 	return raw, header, body
+}
+
+func TestReadFileTextMode_MomentumNotesStayOutOfSource(t *testing.T) {
+	srv, dir := setupTestServer(t)
+	const source = "first\nlast"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "lines.txt"), []byte(source), 0o644))
+
+	legacy := srv.wrapToolHandler(srv.handleReadFile)
+	for _, tool := range []string{"read", "read_file"} {
+		t.Run(tool, func(t *testing.T) {
+			sessionID := "file_momentum_" + tool
+			if tool == "read" {
+				srv.NoteSessionClient(sessionID, "antigravity-client", "1.0")
+			}
+			ctx := WithSessionID(t.Context(), sessionID)
+			for i := 1; i <= momentumEscalateStreak+1; i++ {
+				var res *mcplib.CallToolResult
+				if tool == "read" {
+					res = callFacadeThroughMiddleware(t, srv, ctx, tool, map[string]any{
+						"operation": "file",
+						"target":    map[string]any{"file": "lines.txt"},
+					})
+				} else {
+					var err error
+					res, err = legacy(ctx, makeReq(tool, map[string]any{"path": "lines.txt", "format": "text"}))
+					require.NoError(t, err)
+				}
+				_, header, body := splitReadFileTextOutput(t, res)
+				require.Equal(t, "1-2/2", readHeaderField(header, "lines"))
+				require.Equal(t, source, body, "read %d", i)
+
+				var diagnostics any
+				if res.Meta != nil {
+					diagnostics = res.Meta.AdditionalFields["diagnostics"]
+				}
+				switch i {
+				case momentumReadThreshold:
+					require.Equal(t, []string{momentumNote(i)}, diagnostics)
+				case momentumEscalateStreak:
+					require.Equal(t, []string{momentumEscalationNote(i, false)}, diagnostics)
+				default:
+					require.Nil(t, diagnostics, "unexpected note on read %d", i)
+				}
+			}
+		})
+	}
 }
 
 func readHeaderField(header, key string) string {
@@ -713,7 +751,11 @@ func TestReadFileTextMode_ConcurrentEditAndRoutedViewProvenance(t *testing.T) {
 			require.NotNil(t, wRes.Meta)
 			freshMeta, ok := wRes.Meta.AdditionalFields["freshness"].(map[string]any)
 			require.True(t, ok, "stale text read must populate _meta.freshness")
-			require.Equal(t, true, freshMeta["stale"])
+			require.Equal(t, "exact", freshMeta["content_freshness"])
+			require.NotContains(t, freshMeta, "stale")
+			require.Equal(t, "pending", freshMeta["graph_freshness"])
+			require.Equal(t, "file", freshMeta["freshness_scope"])
+			require.Equal(t, false, freshMeta["complete"])
 
 			staleAssembled.WriteString(wBody)
 			nextCall := readHeaderField(wHdr, "next")
@@ -1807,4 +1849,149 @@ func TestReadFileTextMode_MaxCharsCutInsideLastLineMarksPartial(t *testing.T) {
 	require.Equal(t, "1-3/3 (partial)", readHeaderField(hdr, "lines"))
 	require.Contains(t, hdr, "warning: [content_truncated]")
 	require.Equal(t, "line1\nline2\nline3_", body)
+}
+
+func TestReadFileMultilineCredentialConfig(t *testing.T) {
+	const marker = "inert fixture value B71"
+	for _, tc := range []struct {
+		path, opener, closer string
+	}{
+		{"fixture.toml", "api_token = '''", "'''"},
+		{"fixture.tf", "api_token = <<VALUE", "VALUE"},
+		{".env", "API_TOKEN=\"", "\""},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			srv, dir := setupTestServer(t)
+			raw := tc.opener + "\nfirst value\n" + marker + "\n" + tc.closer + "\nPORT=8080\n"
+			require.NoError(t, os.WriteFile(filepath.Join(dir, tc.path), []byte(raw), 0o600))
+			full := extractTextResult(t, callTool(t, srv, "read_file", map[string]any{"path": tc.path}))
+			require.Equal(t, true, full["secrets_redacted"])
+			require.NotContains(t, full["content"], marker)
+			require.Contains(t, full["content"], "PORT=8080")
+
+			window := extractTextResult(t, callTool(t, srv, "read_file", map[string]any{
+				"path": tc.path, "offset": 3, "limit": 3,
+			}))
+			require.Equal(t, true, window["secrets_redacted"])
+			require.NotContains(t, window["content"], marker)
+			require.Contains(t, window["content"], "PORT=8080")
+		})
+	}
+
+	t.Run("withholds partial read when full context exceeds the bound", func(t *testing.T) {
+		old := maxReadFileWholeFileRedactionBytes
+		maxReadFileWholeFileRedactionBytes = 32
+		t.Cleanup(func() { maxReadFileWholeFileRedactionBytes = old })
+		srv, dir := setupTestServer(t)
+		raw := "api_token = '''\n" + strings.Repeat("padding\n", 8) + marker + "\n'''\n"
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "fixture.toml"), []byte(raw), 0o600))
+		result := callTool(t, srv, "read_file", map[string]any{"path": "fixture.toml", "offset": 10, "limit": 1})
+		require.True(t, result.IsError)
+		require.NotContains(t, fmt.Sprint(result.Content), marker)
+	})
+}
+
+func TestReadFileHCLMultilineCredentialOutsideBlockComment(t *testing.T) {
+	srv, dir := setupTestServer(t)
+	const marker = "inert fixture value B71"
+	const raw = "/* fixture-comment\napi_token = <<NEVER\n*/\nregion = \"fixture-before\"\n" +
+		"api_token = <<VALUE\n" + marker + "\nVALUE\nregion_after = \"fixture-after\"\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "fixture.tf"), []byte(raw), 0o600))
+	full := extractTextResult(t, callTool(t, srv, "read_file", map[string]any{"path": "fixture.tf"}))
+	require.Equal(t, true, full["secrets_redacted"])
+	require.NotContains(t, full["content"], marker)
+	require.Contains(t, full["content"], "fixture-comment")
+	require.Contains(t, full["content"], "fixture-before")
+	require.Contains(t, full["content"], "fixture-after")
+
+	window := extractTextResult(t, callTool(t, srv, "read_file", map[string]any{
+		"path": "fixture.tf", "offset": 6, "limit": 3,
+	}))
+	require.Equal(t, true, window["secrets_redacted"])
+	require.NotContains(t, window["content"], marker)
+	require.Contains(t, window["content"], "fixture-after")
+}
+
+func TestReadFileHCLHeredocTerminatorsAndReferences(t *testing.T) {
+	srv, dir := setupTestServer(t)
+	const marker = "inert fixture value B71"
+	const raw = "note = \"${replace(\"/*\", \"x\", \"y\")}\"\r\n" +
+		"api_token = <<REF\r\n  ${var.token}\r\n  REF\r\napi_token = <<VALUE\r\n" +
+		marker + "\r\n    VALUE\r\nregion_after = \"fixture-after\"\r\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "fixture.tf"), []byte(raw), 0o600))
+	full := extractTextResult(t, callTool(t, srv, "read_file", map[string]any{"path": "fixture.tf"}))
+	require.NotContains(t, full["content"], marker)
+	require.Contains(t, full["content"], "${var.token}")
+	require.Contains(t, full["content"], "fixture-after")
+
+	window := extractTextResult(t, callTool(t, srv, "read_file", map[string]any{
+		"path": "fixture.tf", "offset": 6, "limit": 3,
+	}))
+	require.Equal(t, true, window["secrets_redacted"])
+	require.NotContains(t, window["content"], marker)
+	require.Contains(t, window["content"], "fixture-after")
+}
+
+func TestReadFileDotenvQuotedCredentialRecovery(t *testing.T) {
+	srv, dir := setupTestServer(t)
+	const marker = "inert fixture value B71"
+	const raw = "API_TOKEN='first value\r\n" + marker + "\\'\r\nPORT=fixture-after\r\n" +
+		"APP_SECRET=\"first value\r\nENV_LIKE=inert fixture value B72\r\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".env"), []byte(raw), 0o600))
+	for _, args := range []map[string]any{
+		{"path": ".env"},
+		{"path": ".env", "offset": 2, "limit": 4},
+	} {
+		result := extractTextResult(t, callTool(t, srv, "read_file", args))
+		require.Equal(t, true, result["secrets_redacted"])
+		require.NotContains(t, result["content"], marker)
+		require.NotContains(t, result["content"], "inert fixture value B72")
+		require.Contains(t, result["content"], "PORT=fixture-after")
+	}
+}
+
+func TestReadFileHCLMultilineTemplatePreservesNeighbors(t *testing.T) {
+	srv, dir := setupTestServer(t)
+	const marker = "inert fixture value B71"
+	const raw = "note = \"${format(\n  \"%s\",\n  /* expression comment */\n" +
+		"  \"${replace(\"/*\", \"x\", \"y\")}\"\n)}\"\n" +
+		"api_token = <<REF\n  ${var.token}\n  REF\n" +
+		"db_password = <<VALUE\n${var.token} " + marker + "\n    VALUE\nregion_after = \"fixture-after\"\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "fixture.tf"), []byte(raw), 0o600))
+	full := extractTextResult(t, callTool(t, srv, "read_file", map[string]any{"path": "fixture.tf"}))
+	require.NotContains(t, full["content"], marker)
+	require.Contains(t, full["content"], "/* expression comment */")
+	require.Contains(t, full["content"], "${var.token}")
+	require.Contains(t, full["content"], "fixture-after")
+
+	window := extractTextResult(t, callTool(t, srv, "read_file", map[string]any{
+		"path": "fixture.tf", "offset": 10, "limit": 3,
+	}))
+	require.Equal(t, true, window["secrets_redacted"])
+	require.NotContains(t, window["content"], marker)
+	require.Contains(t, window["content"], "fixture-after")
+}
+
+func TestReadFileDotenvAmbiguousQuotesEveryWindow(t *testing.T) {
+	const marker = "inert fixture value B71"
+	for name, raw := range map[string]string{
+		"backslash before the quote": "DB_PASSWORD='abc\\'\n" + marker + "'\nPORT=fixture-after\n",
+		"unclean outer value":        "NAME=\"x\",\nDB_PASSWORD='abc\n" + marker + "'\nsee \"docs\"\nPORT=fixture-after\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, dir := setupTestServer(t)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, ".env"), []byte(raw), 0o600))
+			full := extractTextResult(t, callTool(t, srv, "read_file", map[string]any{"path": ".env"}))
+			require.Equal(t, true, full["secrets_redacted"])
+			require.NotContains(t, full["content"], marker)
+			require.Contains(t, full["content"], "PORT=fixture-after")
+			lines := strings.Count(raw, "\n")
+			for offset := 1; offset <= lines; offset++ {
+				for limit := 1; limit <= lines; limit++ {
+					result := callTool(t, srv, "read_file", map[string]any{"path": ".env", "offset": offset, "limit": limit})
+					require.NotContains(t, fmt.Sprint(result.Content), marker, "offset %d limit %d", offset, limit)
+				}
+			}
+		})
+	}
 }

@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/graphview"
 )
 
 // The copy-based chain compactor.
@@ -53,7 +55,7 @@ type chainCopier func(ctx context.Context, oldestFirst []int64, to int64) (count
 
 // copyChainAtOnce is the one-shot copy (one transaction per member).
 func (c *CheckoutCoordinator) copyChainAtOnce(ctx context.Context, oldestFirst []int64, to int64) (store_sqlite.GenerationCopyCounts, func(context.Context, bool), error) {
-	counts, err := c.store.FlattenGenerationChain(ctx, oldestFirst, to)
+	counts, err := c.store.FlattenGenerationChain(ctx, oldestFirst, to, graphview.RepairableByLayersAbove)
 	return counts, func(context.Context, bool) {}, err
 }
 
@@ -132,7 +134,7 @@ func (c *CheckoutCoordinator) flattenDirtyChainChecked(
 	}
 
 	phases.next("reservation")
-	generationID, handle, adopted, err := c.store.BeginPayloadGenerationWithStatus(ctx, store_sqlite.PayloadGenerationRequest{
+	reservation := store_sqlite.PayloadGenerationRequest{
 		OwnerKind: head.OwnerKind, GraphID: head.GraphID, LayerID: head.LayerID,
 		CheckoutID: head.CheckoutID, GenerationKind: head.GenerationKind,
 		BaseGenerationID:     root.GenerationID,
@@ -140,17 +142,21 @@ func (c *CheckoutCoordinator) flattenDirtyChainChecked(
 		ProvenanceCommitOID: head.ProvenanceCommitOID, ConfigHash: head.ConfigHash,
 		ExtractorVersions: head.ExtractorVersions, ResolverVersion: head.ResolverVersion,
 		DependencyRevision: head.DependencyRevision, CreatedAt: time.Now().Unix(),
-	})
+	}
+	generationID, handle, adopted, err := c.store.BeginPayloadGenerationWithStatus(ctx, reservation)
 	if err != nil {
 		return dirtyLayerBuild{}, nil, fmt.Errorf("indexer: begin the folded working-tree generation: %w", err)
 	}
 	if adopted {
 		return dirtyLayerBuild{}, nil, fmt.Errorf("%w: generation %d is being built by another writer", errFlattenRefused, generationID)
 	}
+	attempt := attemptFrom(ctx)
+	attempt.payload(GenerationIdentity(reservation), generationID, false)
 	phases.next("copy")
 	counts, finish, err := copy(ctx, oldestFirst, generationID)
 	abandon := func(cause error) {
 		phases.fail()
+		attempt.failed(generationID, generationFailureCause(ctx, cause))
 		if finish != nil {
 			finish(context.WithoutCancel(ctx), false)
 		}
@@ -205,7 +211,7 @@ func (c *CheckoutCoordinator) flattenDirtyChainChecked(
 		return dirtyLayerBuild{}, nil, cause
 	}
 	finish(context.WithoutCancel(ctx), true)
-	markPublicationPhase(ctx, PublicationPublished)
+	markPayloadPhase(ctx, generationID, PublicationPublished)
 	row, found, err := c.catalog.GetViewGeneration(ctx, generationID)
 	if err != nil || !found {
 		if err == nil {
@@ -267,14 +273,24 @@ func verifyFold(ctx context.Context, verify foldVerifier, root int64, oldestFirs
 }
 
 func renderFoldNode(n *graph.Node) string {
-	return fmt.Sprintf("node %s|%s|%s|%s|%d-%d|%s|%v", n.ID, n.Kind, n.Name, n.FilePath, n.StartLine, n.EndLine, n.QualName, n.Meta)
+	return fmt.Sprintf("node %s|%s|%s|%s|%d-%d|%s|%s", n.ID, n.Kind, n.Name, n.FilePath, n.StartLine, n.EndLine, n.QualName, renderFoldMeta(n.Meta))
+}
+
+// renderFoldMeta renders metadata by value. A contract shape is a pointer, at
+// any depth, and fmt would print its address, which differs in every read.
+func renderFoldMeta(meta map[string]any) string {
+	rendered, err := json.Marshal(meta)
+	if err != nil {
+		return fmt.Sprintf("%v", meta)
+	}
+	return string(rendered)
 }
 
 func renderFoldEdge(e *graph.Edge) string {
 	if e == nil {
 		return "edge <nil>"
 	}
-	return fmt.Sprintf("edge %s->%s|%s|%s:%d|%v|%s", e.From, e.To, e.Kind, e.FilePath, e.Line, e.Confidence, e.Origin)
+	return fmt.Sprintf("edge %s->%s|%s|%s:%d|%v|%s|%s", e.From, e.To, e.Kind, e.FilePath, e.Line, e.Confidence, e.Origin, renderFoldMeta(e.Meta))
 }
 
 func foldSortedKeys(m map[string]struct{}) []string {

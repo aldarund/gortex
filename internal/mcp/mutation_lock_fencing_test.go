@@ -632,16 +632,14 @@ func TestMutationLockNoDeadlineAndReadOnlySkipTimer(t *testing.T) {
 
 func TestMutationLockBatchPostWriteForcedReleaseReportsAbandonedFollowup(t *testing.T) {
 	t.Setenv(batchTransactionDirEnv, filepath.Join(t.TempDir(), "transactions"))
-	s, root := setupTestServer(t)
-	s.ToolCallTimeout = 5 * time.Second
-
-	alpha := filepath.Join(root, "post_alpha.go")
-	beta := filepath.Join(root, "post_beta.go")
-	require.NoError(t, os.WriteFile(alpha, []byte("package p\nfunc Alpha() {}\n"), 0o644))
-	require.NoError(t, os.WriteFile(beta, []byte("package p\nfunc Beta() {}\n"), 0o644))
-
 	synctest.Test(t, func(t *testing.T) {
-		defer s.indexer.Close()
+		s, root := setupTestServer(t)
+		s.ToolCallTimeout = 5 * time.Second
+
+		alpha := filepath.Join(root, "post_alpha.go")
+		beta := filepath.Join(root, "post_beta.go")
+		require.NoError(t, os.WriteFile(alpha, []byte("package p\nfunc Alpha() {}\n"), 0o644))
+		require.NoError(t, os.WriteFile(beta, []byte("package p\nfunc Beta() {}\n"), 0o644))
 		betaStarted := make(chan struct{})
 		releaseBetaOK := make(chan struct{})
 		s.batchWriteOverride = func(path string, data []byte, perm os.FileMode) error {
@@ -714,9 +712,9 @@ func TestMutationLockBatchPostWriteForcedReleaseReportsAbandonedFollowup(t *test
 		for _, res := range settled.Results {
 			require.True(t, res.Reindexed, "replayed file %s must be reindexed", res.FilePath)
 		}
+		require.Equal(t, 0, mutationRefs(alpha))
+		require.Equal(t, 0, mutationRefs(beta))
 	})
-	require.Equal(t, 0, mutationRefs(alpha))
-	require.Equal(t, 0, mutationRefs(beta))
 }
 
 func TestMutationLockMultiFileRenamePartialApplyReportsAppliedAndNotApplied(t *testing.T) {

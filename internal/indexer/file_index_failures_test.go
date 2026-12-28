@@ -73,6 +73,7 @@ func TestFullIndexPersistsWalkFailure(t *testing.T) {
 	rows := LoadFileIndexFailures(g, "")
 	require.Len(t, rows, 1)
 	require.True(t, rows[0].PermissionDenied)
+	require.True(t, rows[0].IsDir)
 	require.Contains(t, rows[0].Error, "readdir")
 }
 
@@ -126,6 +127,7 @@ func TestFullIndexFailureLedgerSurvivesShadowDrainAndReopen(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, rows, 1, "unchanged failures survive generation eviction on repeated full indexes")
 		require.True(t, rows[0].PermissionDenied)
+		require.False(t, rows[0].IsDir)
 		require.NoError(t, g.Close())
 	}
 	g, err := store_sqlite.Open(dbPath)
@@ -313,4 +315,12 @@ func TestFileReadReceiptKeepsStatErrorDistinctFromVersionRace(t *testing.T) {
 	require.False(t, errors.Is(idx.fileIndexFailureError(badPath), errFileVersionChanged))
 	require.False(t, idx.recordFileReadVersion("source.go/child.go", badPath, version))
 	require.ErrorIs(t, idx.fileIndexFailureError(badPath), syscall.ENOTDIR)
+}
+
+func TestUnrecordedFailureIsNotAVersionChange(t *testing.T) {
+	idx := newContentSourceIndexer(t, graph.New())
+	idx.SetRootPath(t.TempDir())
+	err := idx.fileIndexFailureError(filepath.Join(idx.rootPath, "never_tried.go"))
+	require.ErrorIs(t, err, errFileIndexFailureUnknown)
+	require.NotErrorIs(t, err, errFileVersionChanged)
 }

@@ -45,10 +45,15 @@ type Target struct {
 	GraphPath string
 	Language  string
 
+	// RelPath is the file's path inside its repository. It decides whether
+	// the file is a test, so a checkout below a folder named `tests` is not
+	// skipped. Empty falls back to AbsPath.
+	RelPath string
+
 	// Source, when non-nil (including an empty non-nil []byte{}), provides
 	// in-memory source bytes to parse directly without touching disk or
-	// calling Confine. AbsPath and GraphPath still govern IsTestPath,
-	// Match.File, and SymbolLookup.
+	// calling Confine. The paths still govern IsTestPath, Match.File, and
+	// SymbolLookup.
 	Source []byte
 
 	// Confine, when set, is called with AbsPath immediately before the
@@ -57,6 +62,14 @@ type Target struct {
 	// location has left its repository (an indexed file later replaced by
 	// a link pointing outside), which the engine cannot judge on its own.
 	Confine func(absPath string) error
+}
+
+// isTest reports whether the target is a test file of its repository.
+func (t Target) isTest() bool {
+	if t.RelPath != "" {
+		return IsTestPath(t.RelPath)
+	}
+	return IsTestPath(t.AbsPath)
 }
 
 // SymbolLookup resolves the enclosing function/method/closure at a
@@ -129,6 +142,12 @@ type Options struct {
 	Concurrency int
 }
 
+// LineSpan is the inclusive, one-based source span of a capture.
+type LineSpan struct {
+	Start int
+	End   int
+}
+
 // Match is a single hit. The fields are deliberately flat so the MCP
 // layer can hand them to the standard wire-format encoders without
 // translation.
@@ -147,6 +166,9 @@ type Match struct {
 	Captures            map[string]string `json:"captures,omitempty"`
 	SourceHash          [32]byte          `json:"-"`
 	AttributionWithheld bool              `json:"-"`
+
+	// CaptureSpans includes every occurrence, even when Captures collapses repeated names.
+	CaptureSpans []LineSpan `json:"-"`
 }
 
 // Result wraps the match list with summary counts. `Truncated` is set
@@ -343,7 +365,7 @@ func buildPlan(opts Options) (*plan, error) {
 			if _, has := d.Languages[t.Language]; !has {
 				continue
 			}
-			if (opts.ExcludeTests || d.ExcludeTests) && IsTestPath(t.AbsPath) {
+			if (opts.ExcludeTests || d.ExcludeTests) && t.isTest() {
 				continue
 			}
 			p.targets = append(p.targets, t)
@@ -380,7 +402,7 @@ func buildPlan(opts Options) (*plan, error) {
 		if opts.Language != "" && t.Language != opts.Language {
 			continue
 		}
-		if opts.ExcludeTests && IsTestPath(t.AbsPath) {
+		if opts.ExcludeTests && t.isTest() {
 			continue
 		}
 		p.targets = append(p.targets, t)
@@ -556,6 +578,10 @@ func matchPrepared(
 				caps[name] = truncateRune(cn.Text, maxMatchText)
 			}
 		}
+		spans := make([]LineSpan, len(h.CaptureNodes))
+		for i, cn := range h.CaptureNodes {
+			spans[i] = LineSpan{Start: cn.StartLine + 1, End: cn.EndLine + 1}
+		}
 		m := Match{
 			File:       t.GraphPath,
 			Line:       line,
@@ -566,6 +592,8 @@ func matchPrepared(
 			Text:       truncateRune(anchor.Text, maxMatchText),
 			Captures:   caps,
 			SourceHash: srcHash,
+
+			CaptureSpans: spans,
 		}
 		if detector != nil {
 			m.Detector = detector.Name
@@ -733,10 +761,12 @@ func sortDedupStrings(in []string) []string {
 // conservative; false negatives (a test we don't recognise) ship
 // matches that the agent can drop, which is much better than false
 // positives (skipping production code that happens to have "test" in
-// the name).
-func IsTestPath(absPath string) bool {
-	base := filepath.Base(absPath)
-	dir := filepath.ToSlash(filepath.Dir(absPath))
+// the name). Pass the path inside the repository: folders above the
+// checkout say nothing about the file.
+func IsTestPath(path string) bool {
+	base := filepath.Base(path)
+	// The leading slash lets a top-level `tests/` match like a nested one.
+	dir := "/" + strings.TrimPrefix(filepath.ToSlash(filepath.Dir(path)), "/")
 	switch {
 	case strings.HasSuffix(base, "_test.go"):
 		return true

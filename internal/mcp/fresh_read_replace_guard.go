@@ -17,10 +17,11 @@ import (
 
 // A require_fresh relation read must answer from a whole published state:
 // the files as they were before a re-index, or as they are after it. An
-// incremental re-index replaces a file in separate store writes (restub,
-// eviction, re-add; structural_replace_gate.go), so a read that runs inside
-// that window sees the file with no rows at all: no target node, no callers,
-// an empty answer. The tier wait before the handler cannot see this, because
+// ordinary save replaces a file in one SQLite transaction, but an answer takes
+// several reads, and some of them can run before the commit and some after.
+// Other re-indexes use separate store writes (restub, eviction, re-add;
+// structural_replace_gate.go), so a read inside their window sees the file
+// with no rows at all: no target node, no callers, an empty answer. The tier wait before the handler cannot see this, because
 // a window can open after the wait (a new edit admitted between the wait and
 // the read), and a re-index with no watcher ticket is never pending there.
 //
@@ -59,7 +60,7 @@ func freshReadReplaceGuarded(ctx context.Context, name string, req mcp.CallToolR
 		return false
 	}
 	switch name {
-	case "verify_change", "get_edit_plan", "change_contract", "preview_edit":
+	case "verify_change", "get_edit_plan", "get_test_targets", "change_contract", "preview_edit":
 		return false
 	}
 	if view := requestViewFromContext(ctx); view != nil && view.readsOwnCheckout() {

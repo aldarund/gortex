@@ -319,7 +319,11 @@ How an entry is read:
 - Gortex runs the command in the repository root with `--output <file>`
   appended to `args`, and sets `SCIP_OUTPUT` to the same path. A tool
   that ignores both and writes `index.scip` or `dump.scip` in the
-  repository root is picked up from there.
+  repository root is picked up from there. A fallback file that already
+  existed before the run is not taken as the run's output, but when the
+  tool rewrites it with a fresh index, that index is copied and the
+  file itself is left in place; one the tool leaves untouched is not
+  used.
 - A tool whose output flag has another name takes the path through the
   `{output}` placeholder: an argument containing `{output}` gets the
   path in its place, and `--output` is then not appended. scip-clang
@@ -392,8 +396,8 @@ Tools the import has been run against:
 
 ## Lifecycle
 
-The router applies these defaults in `cmd/gortex/server.go` and
-`cmd/gortex/mcp.go`:
+The router applies these defaults in
+`internal/serverstack/shared_server.go`:
 
 | Knob              | Default      | What it does                                                                                          |
 | ----------------- | ------------ | ----------------------------------------------------------------------------------------------------- |
@@ -420,7 +424,7 @@ workspace derived from its launch cwd would name a directory that exists
 nowhere and fail the spawn.
 
 The router therefore requires an absolute, existing directory and
-rejects anything else before spawning. `gortex daemon --detach` can be
+rejects anything else before spawning. `gortex daemon start --detach` can be
 started from anywhere; no repo needs to be the daemon's cwd.
 
 ### Checkout workspaces
@@ -481,6 +485,15 @@ rather than costing a second server as well. A refusal stops nothing: the
 budget weighs what eviction could reach before taking any of it, so a pair that
 would still not fit once every unheld pair was stopped leaves them all warm and
 skips its stage alone.
+
+The type check of a committed tree (the shared base, its advance, a commit
+layer) takes a slot from the same budget and gives it back when it ends. To get
+one it may stop unheld pairs the same way, least recently acquired first; a
+checkout stopped like that warms up again at its next edit. Held pairs and other
+committed trees' checks stay out of its reach, and when what is left does not
+free enough it is refused, and the base or layer is published with its
+type-checker results marked `incomplete`. Edits come first: one that needs the
+slot ends the committed tree's check and takes it.
 
 ## Enrichment cost model
 
@@ -611,7 +624,7 @@ Resolution precedence, highest first:
 
 1. The `GORTEX_LSP_SWEEP` environment variable (`demand` / `full` / `off`, with
    `none` accepted as an alias for `off`; case- and whitespace-insensitive). Set
-   it where you launch `gortex daemon` / `gortex server` to dial one run without
+   it where you launch `gortex daemon start` to dial one run without
    editing config.
 2. The `.gortex.yaml` key `semantic.lsp_sweep` (same values).
 3. A per-server default. Most servers have none and fall through to the global
@@ -758,7 +771,7 @@ for the full edit-time diagnostic loop without polling.
 
 A few servers need per-language handling beyond the generic router. These
 knobs are **environment variables** read by the daemon process — set them
-where you launch `gortex daemon` / `gortex server`. There is no `.gortex.yaml`
+where you launch `gortex daemon start`. There is no `.gortex.yaml`
 key for them today; the one exception is `GORTEX_LSP_JDTLS_XMX`, which is also
 read from the server's `env:` list (see the heap cap below).
 

@@ -35,6 +35,10 @@ func LoadFileIndexFailuresWithError(g graph.Reader, repoPrefix string) ([]FileIn
 	return reader.FileIndexFailuresForRepo(repoPrefix)
 }
 
+// errFileIndexFailureUnknown is reported for a file that was not indexed while
+// nothing recorded why. It says nothing about the file on disk.
+var errFileIndexFailureUnknown = errors.New("file was not indexed, reason unknown")
+
 type fileIndexFailureState struct {
 	mu               sync.Mutex
 	loaded           bool
@@ -133,6 +137,10 @@ func (idx *Indexer) loadFileIndexFailures() {
 }
 
 func (idx *Indexer) noteFileIndexFailure(path string, err error) {
+	idx.noteIndexFailure(path, err, false)
+}
+
+func (idx *Indexer) noteIndexFailure(path string, err error, isDir bool) {
 	graphPath := idx.prefixPath(idx.relKey(path))
 	state := &idx.fileIndexFailures
 	state.mu.Lock()
@@ -152,7 +160,7 @@ func (idx *Indexer) noteFileIndexFailure(path string, err error) {
 	}
 	delete(state.cleared, graphPath)
 	row := FileIndexFailure{
-		Path: graphPath, Error: err.Error(), PermissionDenied: errors.Is(err, os.ErrPermission),
+		Path: graphPath, IsDir: isDir, Error: err.Error(), PermissionDenied: errors.Is(err, os.ErrPermission),
 		RepoPrefix: idx.repoPrefix, WorkspaceID: idx.workspaceID, ProjectID: idx.projectID,
 	}
 	if old, exists := state.rows[graphPath]; !exists || old != row {
@@ -177,7 +185,7 @@ func (idx *Indexer) fileIndexFailureError(path string) error {
 		}
 		return errors.New(row.Error)
 	}
-	return errFileVersionChanged
+	return errFileIndexFailureUnknown
 }
 
 func (idx *Indexer) hasFileIndexFailure(path string) bool {

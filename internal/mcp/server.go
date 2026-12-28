@@ -31,6 +31,7 @@ import (
 	"github.com/zzet/gortex/internal/llm/registry"
 	"github.com/zzet/gortex/internal/llm/svc"
 	"github.com/zzet/gortex/internal/modelhint"
+	"github.com/zzet/gortex/internal/persistence"
 	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/profiles"
 	"github.com/zzet/gortex/internal/query"
@@ -132,9 +133,11 @@ func (sh *symbolHistory) All() map[string][]SymbolModification {
 
 // Server wraps the MCP server with Gortex-specific tools.
 type Server struct {
-	sharedIdentity   sharedServerIdentity
-	editAckMode      config.EditAckMode
-	editAckConfigErr error
+	// embeddedIndexRoot pins change detection to an explicit embedded --index.
+	embeddedIndexRoot string
+	sharedIdentity    sharedServerIdentity
+	editAckMode       config.EditAckMode
+	editAckConfigErr  error
 
 	// operatorRedactConfigSecrets / operatorReviewAllowPublic carry the
 	// operator's mcp.redact_config_secrets and review.post.allow_public.
@@ -189,8 +192,8 @@ type Server struct {
 	// dropped by guardRepoRootSet, so each is logged once.
 	droppedGuardRoots sync.Map
 	// scopeWorkspace / scopeProject default-scope every query at this
-	// server instance to a single (workspace, project) tuple. Set by
-	// `gortex server --workspace <slug> [--scope-project <slug>]`.
+	// server instance to a single (workspace, project) tuple. Set from
+	// MultiRepoOptions.ScopeWorkspace and ScopeProject.
 	// Tool handlers consult these via the QueryScope() helper rather
 	// than reading the fields directly.
 	scopeWorkspace string
@@ -289,7 +292,8 @@ type Server struct {
 	// recompute, which shares the Leiden cache); analysisPassActive reports a
 	// pass in flight now that a pass no longer holds analysisMu. See
 	// analysis_pass.go.
-	analysisRunMu      sync.Mutex
+	analysisRunMu      analysisRunLock
+	analysisRunWaiters atomic.Int64
 	analysisPassActive atomic.Bool
 	analysisPassSkips  atomic.Int64
 	// analysisScopedHandle memoizes the view-scoped analysis handle
@@ -421,6 +425,10 @@ type Server struct {
 	// until InitSuppressions fires; the review flow tolerates a nil store.
 	suppressions *suppressionManager
 
+	// detectFlights single-flights identical concurrent detect_changes
+	// computations (detect_singleflight.go). The zero value is ready.
+	detectFlights detectFlightRegistry
+
 	// mutationReceipts tracks watcher tickets that outlive an edit response.
 	// Safety-critical graph consumers wait on these receipts before reading the
 	// graph, so a slow patch is explicit rather than a silent stale read. Test
@@ -432,7 +440,7 @@ type Server struct {
 	// no receipt-history scan when there is no batch gap to repair.
 	batchRepairCandidates atomic.Int64
 	// diffImpactBudget overrides defaultDiffImpactBudget on test servers;
-	// zero selects defaultDiffImpactBudget.
+	// zero selects the default, and a negative value exhausts the budget immediately.
 	diffImpactBudget time.Duration
 	// mutationReceiptAfterFunc replaces retention scheduling in deterministic
 	// tests. Nil uses time.AfterFunc with the unchanged retention windows.
@@ -455,6 +463,10 @@ type Server struct {
 	// test and embedded servers need no constructor wiring.
 	mutationCommits    mutationCommitLedger
 	pendingSourceFiles pendingSourceRegistry
+
+	// slowSourceReads holds the checkouts whose files a name search could not
+	// all read in time (source_name_search.go).
+	slowSourceReads slowSourceReads
 
 	// mutationPreCommitHook is a fault-injection seam, nil in production. It
 	// fires between registering a commit and the cancellation gate that guards
@@ -756,6 +768,10 @@ type Server struct {
 	// saved-scope store (see scopes.go).
 	scopesOnce sync.Once
 	scopes     *scopeStore
+
+	// changes holds the change records of every session (see
+	// change_session.go).
+	changes changeStore
 }
 
 // sessionFor returns the session-scoped state for the current request.
@@ -791,6 +807,7 @@ func (s *Server) ReleaseSession(id string) {
 	if s.sessions != nil {
 		s.sessions.release(id)
 	}
+	s.changes.drop(id)
 	if s.diagBroadcaster != nil {
 		s.diagBroadcaster.unsubscribe(id)
 	}
@@ -960,6 +977,14 @@ func (ss *sessionState) markCueOnce(key string) bool {
 	}
 	ss.emittedCues[key] = true
 	return true
+}
+
+// cueEmitted reports whether a cue was already emitted this session, without
+// spending it.
+func (ss *sessionState) cueEmitted(key string) bool {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	return ss.emittedCues[key]
 }
 
 type lastSearchState struct {
@@ -1589,8 +1614,7 @@ type MultiRepoOptions struct {
 	CheckoutLifecycle *indexer.CheckoutLifecycle
 	ActiveProject     string
 	// ScopeWorkspace is the workspace slug filter applied as the
-	// default scope on every query. Set by `gortex server --workspace
-	// <slug>`. Empty disables the filter.
+	// default scope on every query. Empty disables the filter.
 	ScopeWorkspace string
 	// ScopeProject narrows further inside ScopeWorkspace (no effect
 	// without it).
@@ -1632,7 +1656,7 @@ Worktree and branch routing:
 // codingAgentInstructions is intentionally terse because some MCP hosts repeat
 // initialize instructions beside every rendered tool. It describes what to do,
 // not how the server versions or implements its tool surface.
-const codingAgentInstructions = `When Gortex can serve the step: MUST use Gortex MCP. First explicit-file read per new user request: read(operation:"file", target:{file:"<path>"}, options:{new_user_task:true}); do not localize. Diagnosis/change: explore(operation:"task"); 1 focused follow-up. For a location-only answer: explore(operation:"localize"); obey completion.required_action and stop at answer_ready. For change lookups, follow explicit continuation. Pre-edit: change(operation:"impact"); signature: change(operation:"verify"). Mutate only via edit/refactor. Post-edit: change(operation:"detect"), tests/guards/contract. capabilities only if fields unknown.
+const codingAgentInstructions = `When Gortex can serve the step: MUST use Gortex MCP. First explicit-file read per new user request: read(operation:"file", target:{file:"<path>"}, options:{new_user_task:true}); do not localize. Diagnosis/change: explore(operation:"task"); 1 focused follow-up. For a location-only answer: explore(operation:"localize"); obey completion.required_action and stop at answer_ready. For change lookups, follow explicit continuation. Pre-edit: change(operation:"impact"); signature: change(operation:"verify"). Mutate only via edit/refactor. Post-edit: change(operation:"detect"), tests/contract. capabilities only if fields unknown.
 
 Worktree and branch routing:
 
@@ -1902,6 +1926,11 @@ func (s *Server) DegradedNote() string {
 	s.degradedMu.RLock()
 	defer s.degradedMu.RUnlock()
 	return s.degradedNote
+}
+
+// SetEmbeddedIndexRoot binds an embedded server to its explicit index before serving requests.
+func (s *Server) SetEmbeddedIndexRoot(root string) {
+	s.embeddedIndexRoot = root
 }
 
 // SetDegradedNote records a one-line explanation of a degraded operating
@@ -2187,6 +2216,7 @@ func NewServer(engine *query.Engine, g graph.Store, idx *indexer.Indexer, watche
 	s.registerPostFilterTools()
 	s.registerPlanningModeTool()
 	s.registerWorkflowTool()
+	s.registerChangeSessionTool()
 	s.registerScopeTools()
 	s.registerAnalysisTools()
 	s.registerEnhancementTools()
@@ -2324,6 +2354,11 @@ func (s *Server) SetupLLM(cfg llm.Config) {
 		s.logger.Warn("custom LLM provider", zap.String("warning", w))
 	}
 	if !cfg.IsEnabled() {
+		if hint := llm.RetiredPresetHint(cfg.ProviderName()); hint != "" {
+			s.logger.Warn("LLM provider unavailable — `ask` tool and search assist disabled",
+				zap.String("provider", cfg.ProviderName()),
+				zap.String("hint", hint))
+		}
 		return
 	}
 	backend := svc.NewInProcessBackend(s.engine, s.effectiveContractRegistry)
@@ -2358,7 +2393,7 @@ func (s *Server) InitFeedback(cacheDir, repoPath string) {
 // Empty arguments yield an in-memory-only manager (still wired
 // to the tools, just doesn't flush to disk).
 func (s *Server) InitNotes(cacheDir, repoPath string) {
-	s.notes = newNotesManager(cacheDir, repoPath)
+	s.notes = newNotesManager(cacheDir, repoPath, s.logger)
 }
 
 // InitLearnedTools wires the per-workspace learned tool surface and hydrates
@@ -2467,7 +2502,7 @@ func (s *Server) workspaceIDForCWD(cwd string) string {
 // session) — notebook entries are committed to git so they travel
 // with the repo and surface in PR reviews.
 func (s *Server) InitNotebook(repoPath string) {
-	s.notebook = newNotebookManager(repoPath)
+	s.notebook = newNotebookManager(repoPath, s.logger)
 }
 
 // InitSuppressions initializes the durable per-repo review-finding
@@ -2481,14 +2516,17 @@ func (s *Server) InitSuppressions(cacheDir, repoPath string) {
 }
 
 func (s *Server) InitMemories(cacheDir, repoPath string) {
-	s.memories = newMemoryManager(cacheDir, repoPath)
+	s.memories = newMemoryManager(cacheDir, repoPath, s.logger)
 	// Mount the user-level global store. Defaults to ~/.gortex/memories;
 	// an absolute $XDG_DATA_HOME relocates it to
 	// <XDG_DATA_HOME>/gortex/memories. Failures (no $HOME, unreadable
 	// home) leave globalMemories nil; tools detect that and surface a
 	// clear error rather than silently dropping global writes.
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		s.globalMemories = newMemoryManager(platform.MemoriesDir(), "global")
+		if err := persistence.JoinGlobalMemories(platform.MemoriesDir()); err != nil && s.logger != nil {
+			s.logger.Warn("could not take over the global memories of an earlier version", zap.Error(err))
+		}
+		s.globalMemories = newMemoryManager(platform.MemoriesDir(), persistence.GlobalMemoryScope, s.logger)
 	}
 }
 
@@ -2536,7 +2574,7 @@ func (s *Server) resolveMemoryStores(scope string) []*memoryManager {
 }
 
 // WorkspaceScope returns the default workspace slug filter applied
-// to every query (set by `gortex server --workspace`). Empty
+// to every query (set from MultiRepoOptions.ScopeWorkspace). Empty
 // means no scope; tools that consult it should fall back to the
 // global multi-workspace view.
 func (s *Server) WorkspaceScope() string { return s.scopeWorkspace }
@@ -3451,7 +3489,7 @@ func (s *Server) getCommunities() *analysis.CommunityResult {
 // straight from the cache. The reported stats describe a no-op
 // incremental run (no changed packages, no repartitioned nodes) so
 // callers see the cache hit on the wire.
-func (s *Server) incrementalCommunities() (*analysis.CommunityResult, analysis.IncrementalCommunityStats) {
+func (s *Server) incrementalCommunities(ctx context.Context) (*analysis.CommunityResult, analysis.IncrementalCommunityStats, error) {
 	_ = s.ensureCommunitiesMaterialized()
 	_ = s.ensureLeidenMaterialized()
 	// The fast path reads under the read lock; the recompute runs outside
@@ -3459,12 +3497,14 @@ func (s *Server) incrementalCommunities() (*analysis.CommunityResult, analysis.I
 	// only its install takes the lock — a reader never waits for a Leiden
 	// run (analysis_pass.go).
 	if result, stats, ok := s.cachedIncrementalCommunities(); ok {
-		return result, stats
+		return result, stats, nil
 	}
-	s.analysisRunMu.Lock()
+	if err := s.lockAnalysisRunForCall(ctx); err != nil {
+		return nil, analysis.IncrementalCommunityStats{}, err
+	}
 	defer s.analysisRunMu.Unlock()
 	if result, stats, ok := s.cachedIncrementalCommunities(); ok {
-		return result, stats
+		return result, stats, nil
 	}
 	s.analysisMu.RLock()
 	cur := s.currentCommunityToken()
@@ -3499,7 +3539,7 @@ func (s *Server) incrementalCommunities() (*analysis.CommunityResult, analysis.I
 	s.hotspotsReady = false
 	s.hotspotsOwned = false
 	s.analysisEpoch++
-	return result, stats
+	return result, stats, nil
 }
 
 // cachedIncrementalCommunities is incrementalCommunities' cache hit: the
@@ -3727,11 +3767,9 @@ func (s *Server) ServeStdio() error {
 // marker, so caller-named paths stay confined to the indexed repository.
 func (s *Server) ServeStdioInDir(cwd string) error {
 	defer s.retireSymbolPages()
-	if cwd == "" {
-		return server.ServeStdio(s.mcpServer)
-	}
+	defer s.changes.drop("")
 	return server.ServeStdio(s.mcpServer, server.WithStdioContextFunc(func(ctx context.Context) context.Context {
-		return WithSessionCWD(ctx, cwd)
+		return WithSessionCWD(withEmbeddedStdio(ctx), cwd)
 	}))
 }
 

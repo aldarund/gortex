@@ -93,6 +93,65 @@ func TestInstallPermissionsLeavesMalformedPermissions(t *testing.T) {
 	}
 }
 
+// TestInitWarnsAboutSettingsItCannotMerge: init carries on past local settings
+// whose hooks it cannot merge into, or shared settings whose permissions it
+// cannot, leaves the file as it is and says so in the result, which the
+// summary shows where the progress UI drops stderr.
+func TestInitWarnsAboutSettingsItCannotMerge(t *testing.T) {
+	for _, tc := range []struct{ file, before, want string }{
+		{file: "settings.local.json", before: `{"hooks":"x"}`, want: "could not install hook"},
+		{file: "settings.json", before: `{"permissions":"x"}`, want: "could not install permissions"},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			env := pluginTestEnv(t)
+			path := filepath.Join(env.Root, ".claude", tc.file)
+			writeSettingsFile(t, path, tc.before)
+
+			res, err := New().Apply(env, agents.ApplyOpts{})
+			if err != nil {
+				t.Fatalf("apply: %v", err)
+			}
+			if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], tc.want) || !strings.Contains(res.Warnings[0], path) {
+				t.Errorf("warnings = %q, want one saying %q about %s", res.Warnings, tc.want, path)
+			}
+			if after, _ := os.ReadFile(path); string(after) != tc.before {
+				t.Errorf("%s was rewritten to %s", path, after)
+			}
+		})
+	}
+}
+
+// TestInstallReportsSettingsItCannotMerge: install stops on user settings
+// whose hooks it cannot merge into, and carries on past permissions it cannot
+// merge into, saying so in the result. Both name the file.
+func TestInstallReportsSettingsItCannotMerge(t *testing.T) {
+	for _, tc := range []struct {
+		before, want string
+		stops        bool
+	}{
+		{before: `{"hooks":"x"}`, want: "global hooks: hooks in", stops: true},
+		{before: `{"permissions":"x"}`, want: "could not install global permissions"},
+	} {
+		t.Run(tc.before, func(t *testing.T) {
+			env := pluginTestEnv(t)
+			env.Mode = agents.ModeGlobal
+			path := userSettingsPath(env.Home)
+			writeSettingsFile(t, path, tc.before)
+
+			res, err := New().Apply(env, agents.ApplyOpts{})
+			got := fmt.Sprint(res.Warnings)
+			if err != nil {
+				got = err.Error()
+			} else if len(res.Warnings) == 1 {
+				got = res.Warnings[0]
+			}
+			if (err != nil) != tc.stops || !strings.HasPrefix(got, tc.want) || !strings.Contains(got, path) {
+				t.Errorf("apply: error %v, warnings %q; want stops %v with %q about %s", err, res.Warnings, tc.stops, tc.want, path)
+			}
+		})
+	}
+}
+
 // TestClaudeCodeProjectModeCreatesCanonicalArtifacts is the
 // acceptance test for the most important adapter. It asserts that
 // a fresh project gets:
@@ -1601,4 +1660,74 @@ func TestInitTeamDryRunMatchesRun(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestUpsertGlobalMCPConfigBackupOnlyFromThisRun guards issue #3161: a dry
+// run must leave an existing .bak alone, and a valid config must not rename
+// a backup left over from an earlier run.
+func TestUpsertGlobalMCPConfigBackupOnlyFromThisRun(t *testing.T) {
+	t.Run("dry run leaves existing backup", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, ".claude.json")
+		writeSettingsFile(t, path, `{not valid json`)
+		bak := path + ".bak"
+		writeSettingsFile(t, bak, "previous backup")
+		before, _ := os.ReadFile(path)
+
+		if _, err := upsertGlobalMCPConfig(io.Discard, path, agents.ApplyOpts{DryRun: true}); err != nil {
+			t.Fatalf("dry run on malformed config failed: %v", err)
+		}
+		if after, _ := os.ReadFile(path); string(after) != string(before) {
+			t.Fatalf("dry run changed %s", path)
+		}
+		if got, err := os.ReadFile(bak); err != nil || string(got) != "previous backup" {
+			t.Fatalf("backup was renamed or changed: err=%v body=%q", err, got)
+		}
+		matches, _ := filepath.Glob(path + ".bak-*")
+		if len(matches) != 0 {
+			t.Fatalf("dry run created timestamped backups: %v", matches)
+		}
+	})
+
+	t.Run("malformed config creates timestamped backup on real run", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, ".claude.json")
+		writeSettingsFile(t, path, `{not valid json`)
+
+		if _, err := upsertGlobalMCPConfig(io.Discard, path, agents.ApplyOpts{}); err != nil {
+			t.Fatal(err)
+		}
+		matches, _ := filepath.Glob(path + ".bak-*")
+		if len(matches) != 1 {
+			t.Fatalf("expected 1 timestamped backup, got %v", matches)
+		}
+	})
+
+	t.Run("valid config leaves old backup", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, ".claude.json")
+		writeSettingsFile(t, path, `{"mcpServers":{"other":{"command":"other"}}}`)
+		bak := path + ".bak"
+		writeSettingsFile(t, bak, "old backup")
+
+		if _, err := upsertGlobalMCPConfig(io.Discard, path, agents.ApplyOpts{}); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(bak); err != nil || string(got) != "old backup" {
+			t.Fatalf("unrelated backup was renamed or changed: err=%v body=%q", err, got)
+		}
+		matches, _ := filepath.Glob(path + ".bak-*")
+		if len(matches) != 0 {
+			t.Fatalf("renamed an unrelated backup: %v", matches)
+		}
+	})
+}
+
+// TestClaudeCodeRejectsWrongTypedMCPServers keeps a wrongly typed mcpServers
+// value intact and stops setup instead of replacing it (#3286).
+func TestClaudeCodeRejectsWrongTypedMCPServers(t *testing.T) {
+	env := pluginTestEnv(t)
+	env.Mode = agents.ModeGlobal
+	path := userClaudeJSONPath(env.Home)
+	agentstest.AssertRejectsWrongTypedMCPServers(t, New(), env, path, agents.ApplyOpts{})
 }

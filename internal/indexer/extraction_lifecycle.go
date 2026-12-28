@@ -97,12 +97,17 @@ func (idx *Indexer) ExtractBuffer(language, relPath string, src []byte) (*parser
 }
 
 // Close rejects new extraction admissions, waits for every admitted request,
-// then terminates the long-lived crash-isolation workers. It is idempotent.
+// then terminates the long-lived crash-isolation workers and deletes the
+// resolver's temporary database, for which it doesn't wait. It is idempotent.
 func (idx *Indexer) Close() {
 	if idx == nil {
 		return
 	}
 	idx.extractionLifecycle.closeAndWait()
+	idx.abandonParkedCatchup()
 	idx.releaseProjectedExtractions()
 	idx.closeParsePool()
+	if idx.resolver != nil {
+		idx.resolver.Close()
+	}
 }

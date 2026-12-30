@@ -1,0 +1,33 @@
+name: Dedicated checkout macOS measurements
+on:
+  push:
+    branches: [measure/3601-dedicated-gates]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 9d41464cf4d5715afe1b4f06aa1b053ca951dc07
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: candidate/go.mod
+          cache: false
+      - name: Run dedicated checkout gate on the exact PR revision
+        run: |
+          set -euo pipefail
+          cp internal/indexer/gate_2615.go candidate/internal/indexer/
+          cp internal/mcp/gate_2615_test.go candidate/internal/mcp/
+          cd candidate
+          git config --global user.name 'Gortex benchmark'
+          git config --global user.email 'benchmark@localhost.invalid'
+          go version
+          go test -trimpath -run '^Test(GateImpact2615|DedicatedFreshImpactAcrossWorkingTreeAndHEAD)$' -count=1 -timeout 8m -v ./internal/mcp

@@ -4,6 +4,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
@@ -110,15 +112,70 @@ func TestRefViewFileReadCarriesTheViewIdentity(t *testing.T) {
 	}
 }
 
+func pauseRefBuilds(t *testing.T, stack *refStack) *indexer.ViewBuildGate {
+	t.Helper()
+	gate := indexer.NewViewBuildGate()
+	stack.lifecycle.SetBuildGate(gate)
+	t.Cleanup(func() { _ = stack.lifecycle.Close() })
+	t.Cleanup(gate.Open)
+	return gate
+}
+
+func TestRefViewBuildingFileReadHonorsScopeAndCapabilities(t *testing.T) {
+	t.Setenv("GORTEX_TOOLS", "facade-v1")
+	stack := newRefStack(t)
+	other := writeViewRepo(t, t.TempDir(), "other-ws", map[string]string{
+		"edit.go": "package other\n\nfunc Other() {}\n",
+	})
+	_, err := stack.srv.multiIndexer.TrackRepoCtx(t.Context(), config.RepoEntry{Path: other, Name: "other", Workspace: "other-ws"})
+	require.NoError(t, err)
+	owner := WithSessionCWD(WithSessionID(t.Context(), refTestSession), stack.repo)
+	foreign := WithSessionCWD(WithSessionID(t.Context(), "other-session"), other)
+	// Prove the second session is scoped to a tracked repository, not deny-all.
+	repos, bound := stack.srv.sessionWorkspaceRepoSet(foreign)
+	require.True(t, bound)
+	require.Equal(t, map[string]bool{"other": true}, repos)
+
+	pauseRefBuilds(t, stack)
+	read := func(ctx context.Context, args map[string]any) *mcplib.CallToolResult {
+		t.Helper()
+		args["operation"] = "file"
+		args["target"] = map[string]any{"file": "edit.go"}
+		args["view"] = map[string]any{"kind": "commit", "value": stack.featureCommit, "graph_id": stack.graphID}
+		args["output"] = map[string]any{"format": "json"}
+		return callFacadeThroughMiddleware(t, stack.srv, ctx, "read", args)
+	}
+	plain := read(owner, map[string]any{})
+	require.False(t, plain.IsError, viewResultText(t, plain))
+	require.Contains(t, refResultString(t, refResultObject(t, plain), "content"), "func New()")
+	rider := resultFreshness(t, plain)
+	require.Equal(t, "pending", rider["graph_freshness"])
+	token := rider["build_token"].(string)
+	require.NotEmpty(t, token)
+
+	denied := read(foreign, map[string]any{})
+	assertToolError(t, denied, graphview.CodeSelectorOutOfScope)
+	require.NotContains(t, viewResultText(t, denied), token)
+	require.NotContains(t, viewResultText(t, denied), "func New()")
+
+	// These controls are top-level request arguments, not read.file options.
+	for key, value := range map[string]any{
+		requireCompleteArgName:      true,
+		requiredCapabilitiesArgName: []any{string(graphview.CapSyntaxGraph)},
+	} {
+		refused := read(owner, map[string]any{key: value})
+		assertToolError(t, refused, graphview.CodeViewBuilding)
+		require.Contains(t, viewResultText(t, refused), token, key)
+		require.NotContains(t, viewResultText(t, refused), "func New()", key)
+	}
+}
+
 func TestRefViewBuildingReadsOnlyTheResolvedBlob(t *testing.T) {
 	t.Setenv("GORTEX_TOOLS", "facade-v1")
 	stack := newRefStack(t)
 	stack.dirty(t, "edit.go", "package repo\n\nfunc Dirty() {}\n")
 	stack.dirty(t, "local.go", "package repo\nfunc LocalOnly() {}\n")
-	gate := indexer.NewViewBuildGate()
-	stack.lifecycle.SetBuildGate(gate)
-	t.Cleanup(func() { _ = stack.lifecycle.Close() })
-	t.Cleanup(gate.Open)
+	gate := pauseRefBuilds(t, stack)
 
 	// Keep the build paused so neither the refusal nor the exact file read
 	// depends on finishing an extraction within a particular time window.
@@ -156,6 +213,30 @@ func TestRefViewBuildingReadsOnlyTheResolvedBlob(t *testing.T) {
 	require.Equal(t, graphview.ViewFileURI(rider["view_fingerprint"].(string), refTestPrefix, "edit.go"), obj["view_uri"])
 	pin := rider["immutable_view"].(map[string]any)
 	require.Equal(t, map[string]any{"kind": "commit", "value": stack.featureCommit, "graph_id": stack.graphID}, pin)
+
+	t.Run("text and JSON agree while the graph is pending", func(t *testing.T) {
+		text := callFacadeThroughMiddleware(t, stack.srv, ctx, "read", map[string]any{
+			"operation": "file", "target": map[string]any{"file": "edit.go"}, "view": sel,
+			"options": map[string]any{"offset": 3, "limit": 1}, "require_exact": true,
+			"output": map[string]any{"format": "text"},
+		})
+		require.False(t, text.IsError, viewResultText(t, text))
+		header, body, ok := strings.Cut(viewResultText(t, text), "\n---\n")
+		require.True(t, ok)
+		require.Equal(t, "func New() {}", strings.TrimSpace(body))
+		require.Contains(t, header, "resolved_commit="+stack.featureCommit)
+		require.Contains(t, header, "graph_freshness=pending")
+		_, encoded, ok := strings.Cut(header, "immutable_view=")
+		require.True(t, ok)
+		var textPin map[string]any
+		require.NoError(t, json.NewDecoder(strings.NewReader(encoded)).Decode(&textPin))
+		require.Equal(t, pin, textPin)
+		require.NotNil(t, text.Meta)
+		meta := text.Meta.AdditionalFields["freshness"].(map[string]any)
+		require.Equal(t, rider["build_token"], meta["build_token"])
+		require.Equal(t, "pending", meta["graph_freshness"])
+		require.Equal(t, stack.featureCommit, meta["resolved_commit"])
+	})
 
 	// The ref moves before the follow-up. Its pinned selector names the same
 	// bytes even when the commit's own graph has not yet been published.

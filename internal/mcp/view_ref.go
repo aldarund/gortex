@@ -32,7 +32,7 @@ import (
 const refViewRetryAfterSeconds = 2
 
 // viewForRefSelector serves a view of one graph at a committed selector.
-func (s *Server) viewForRefSelector(ctx context.Context, selector graphview.Selector) (*requestView, error) {
+func (s *Server) viewForRefSelector(ctx context.Context, selector graphview.Selector, policy requestViewPolicy) (*requestView, error) {
 	graphID, err := s.refViewGraphID(ctx, selector)
 	if err != nil {
 		return nil, err
@@ -89,12 +89,37 @@ func (s *Server) viewForRefSelector(ctx context.Context, selector graphview.Sele
 	if result.State == store_sqlite.RefViewReady && result.GenerationID > 0 {
 		return s.materializeRefView(ctx, dedicated, result.GenerationID, result.Resolved.TreeOID, rider)
 	}
+	if policy.allowRefFile && result.State == store_sqlite.RefViewBuilding && rider.ResolvedCommit != "" && rider.ResolvedTree != "" {
+		// EnsureRefView has checked repository admission and resolved the selector.
+		// Pin that tree, not the previously published generation of a moving ref.
+		noteRefBuild(rider, result)
+		rider.ViewFingerprint = "tree-" + rider.ResolvedTree
+		rider.MarkExact(rider.ViewFingerprint)
+		return &requestView{
+			rider:              rider,
+			files:              s.refFiles(ctx, dedicated, rider.ViewFingerprint, rider.ResolvedTree, 0),
+			declared:           graphview.Completeness{graphview.CapSourceSnapshot: graphview.StateComplete},
+			sourceGraphPending: true,
+		}, nil
+	}
 	return s.refViewBuilding(ctx, dedicated, result, rider)
+}
+
+func noteRefBuild(rider *graphview.ViewRider, result indexer.RefViewResult) string {
+	rider.BuildToken = result.BuildToken
+	rider.RetryAfter = refViewRetryAfterSeconds
+	build := buildTokenOrUnknown(result.BuildToken)
+	if progress := result.Progress; progress != nil {
+		rider.BuildPhase, rider.BuildPlace = progress.Phase, progress.Place
+		rider.BuildSince = progress.Since.UTC().Format(time.RFC3339)
+		build = fmt.Sprintf("%s (%s)", build, progress)
+	}
+	return build
 }
 
 // refViewBuilding answers a selection whose payload is still being produced.
 //
-// A view that has never published anything is a plain refusal carrying the
+// Graph requests with no published generation get a refusal carrying the
 // build to poll. A view that IS serving something older may answer with it,
 // but only labelled: the generation describes a tree the selector has moved
 // off, so handing it back as the requested view would be a wrong answer that
@@ -105,15 +130,7 @@ func (s *Server) refViewBuilding(
 	result indexer.RefViewResult,
 	rider *graphview.ViewRider,
 ) (*requestView, error) {
-	rider.BuildToken = result.BuildToken
-	rider.RetryAfter = refViewRetryAfterSeconds
-	build := buildTokenOrUnknown(result.BuildToken)
-	if progress := result.Progress; progress != nil {
-		rider.BuildPhase, rider.BuildPlace = progress.Phase, progress.Place
-		rider.BuildSince = progress.Since.UTC().Format(time.RFC3339)
-		build = fmt.Sprintf("%s (%s)", build, progress)
-	}
-
+	build := noteRefBuild(rider, result)
 	stored, found, err := s.lifecycle.RefViewGeneration(ctx, result.RefViewID)
 	if err == nil && found && stored.ActiveGenerationID > 0 {
 		fallback, ferr := s.materializeRefView(ctx, dedicated, stored.ActiveGenerationID, stored.ActiveTree, rider)
@@ -131,9 +148,11 @@ func (s *Server) refViewBuilding(
 			return fallback, nil
 		}
 	}
-	return nil, graphview.NewViewError(graphview.CodeViewBuilding, fmt.Sprintf(
-		"ref view %s is building as build %s; retry after %ds",
-		result.RefViewID, build, refViewRetryAfterSeconds))
+	message := fmt.Sprintf("ref view %s is building as build %s; retry after %ds", result.RefViewID, build, refViewRetryAfterSeconds)
+	if rider.ResolvedCommit != "" && rider.ResolvedTree != "" {
+		message += fmt.Sprintf(`; for source now use read.file with a repo-relative path and view:{"kind":"commit","value":%q,"graph_id":%q}`, rider.ResolvedCommit, rider.GraphID)
+	}
+	return nil, graphview.NewViewError(graphview.CodeViewBuilding, message)
 }
 
 // buildTokenOrUnknown names the build a caller polls. An empty token means the
@@ -166,7 +185,12 @@ func (s *Server) materializeRefView(
 
 	routed := &requestView{reader: view.Reader, materialized: view, rider: rider}
 	routed.bindSources(view.GenerationSources(), s.graph)
-	routed.files = &refViewFiles{
+	routed.files = s.refFiles(ctx, dedicated, fingerprint, treeOID, generationID)
+	return routed, nil
+}
+
+func (s *Server) refFiles(ctx context.Context, dedicated store_sqlite.DedicatedGraph, fingerprint, treeOID string, generationID int64) *refViewFiles {
+	return &refViewFiles{
 		store:        s.viewStore(),
 		fingerprint:  fingerprint,
 		repoPrefix:   dedicated.RepoPrefix,
@@ -174,7 +198,12 @@ func (s *Server) materializeRefView(
 		treeOID:      treeOID,
 		generationID: generationID,
 	}
-	return routed, nil
+}
+
+// A source-only binding has no graph. In particular it must not enrich a file
+// with symbols or dependents from the canonical checkout.
+func (v *requestView) refFileOnly() bool {
+	return v != nil && v.files != nil && v.materialized == nil
 }
 
 // refViewGraphID decides which graph a ref composes over.

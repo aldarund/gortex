@@ -15,6 +15,7 @@ import (
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 
+	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
@@ -109,6 +110,91 @@ func TestRefViewFileReadCarriesTheViewIdentity(t *testing.T) {
 	}
 }
 
+func TestRefViewBuildingReadsOnlyTheResolvedBlob(t *testing.T) {
+	t.Setenv("GORTEX_TOOLS", "facade-v1")
+	stack := newRefStack(t)
+	stack.dirty(t, "edit.go", "package repo\n\nfunc Dirty() {}\n")
+	stack.dirty(t, "local.go", "package repo\nfunc LocalOnly() {}\n")
+	gate := indexer.NewViewBuildGate()
+	stack.lifecycle.SetBuildGate(gate)
+	t.Cleanup(func() { _ = stack.lifecycle.Close() })
+	t.Cleanup(gate.Open)
+
+	// Keep the build paused so neither the refusal nor the exact file read
+	// depends on finishing an extraction within a particular time window.
+	ctx := WithSessionCWD(WithSessionID(t.Context(), refTestSession), stack.repo)
+	sel := refSelector("git_ref", "refs/heads/feature")
+	sel["graph_id"] = stack.graphID
+	pending := callFacadeThroughMiddleware(t, stack.srv, ctx, "search", map[string]any{
+		"operation": "text", "query": "func New", "view": sel,
+	})
+	require.True(t, pending.IsError)
+	require.Contains(t, viewResultText(t, pending), graphview.CodeViewBuilding)
+	require.Contains(t, viewResultText(t, pending), "read.file")
+	require.Contains(t, viewResultText(t, pending), stack.featureCommit)
+
+	read := func(view map[string]any, path string, options map[string]any) *mcplib.CallToolResult {
+		t.Helper()
+		return callFacadeThroughMiddleware(t, stack.srv, ctx, "read", map[string]any{
+			"operation": "file", "target": map[string]any{"file": path}, "view": view,
+			"options": options, "require_exact": true, "output": map[string]any{"format": "json"},
+		})
+	}
+	res := read(sel, "edit.go", map[string]any{"offset": 3, "limit": 1})
+	require.False(t, res.IsError, viewResultText(t, res))
+	obj := refResultObject(t, res)
+	require.Equal(t, "func New() {}", strings.TrimSpace(refResultString(t, obj, "content")))
+	require.Equal(t, "view", obj["served_from"])
+	require.NotContains(t, obj, "dependents")
+	rider := resultFreshness(t, res)
+	require.Equal(t, true, rider["exact"])
+	require.Equal(t, stack.featureCommit, rider["resolved_commit"])
+	require.Equal(t, stack.featureTree, rider["resolved_tree"])
+	require.Equal(t, "pending", rider["graph_freshness"])
+	require.NotEmpty(t, rider["build_token"])
+	require.Equal(t, "file", rider["capability_scope"])
+	require.Equal(t, graphview.ViewFileURI(rider["view_fingerprint"].(string), refTestPrefix, "edit.go"), obj["view_uri"])
+	pin := rider["immutable_view"].(map[string]any)
+	require.Equal(t, map[string]any{"kind": "commit", "value": stack.featureCommit, "graph_id": stack.graphID}, pin)
+
+	// The ref moves before the follow-up. Its pinned selector names the same
+	// bytes even when the commit's own graph has not yet been published.
+	refGit(t, stack.repo, "update-ref", "refs/heads/feature", "HEAD")
+	next := read(pin, "edit.go", map[string]any{"offset": 3, "limit": 1})
+	require.False(t, next.IsError, viewResultText(t, next))
+	require.Equal(t, obj["content"], refResultObject(t, next)["content"])
+	require.Equal(t, stack.featureCommit, resultFreshness(t, next)["resolved_commit"])
+
+	missing := read(pin, "local.go", map[string]any{})
+	require.True(t, missing.IsError)
+	require.Contains(t, viewResultText(t, missing), stack.featureCommit)
+	require.NotContains(t, viewResultText(t, missing), "LocalOnly")
+	for _, tc := range []struct {
+		option string
+		value  any
+		want   string
+	}{
+		{"physical_evidence", true, "physical_evidence"},
+		{"keep", "New", graphview.CodeViewBuilding},
+		{"require_fresh", true, "committed_base_advance_unimplemented"},
+	} {
+		refused := read(pin, "edit.go", map[string]any{tc.option: tc.value})
+		require.True(t, refused.IsError, viewResultText(t, refused))
+		require.Contains(t, viewResultText(t, refused), tc.want)
+		require.NotContains(t, viewResultText(t, refused), "func New")
+	}
+
+	gate.Open()
+	stack.awaitRefViewReady(t, graphview.SelectorCommit, stack.featureCommit)
+	ready := read(pin, "edit.go", map[string]any{})
+	require.False(t, ready.IsError, viewResultText(t, ready))
+	fresh := resultFreshness(t, ready)
+	require.NotEqual(t, "pending", fresh["graph_freshness"])
+	require.NotContains(t, fresh, "build_token")
+	require.NotContains(t, fresh, "stale")
+	require.Equal(t, pin, fresh["immutable_view"])
+}
+
 // TestRefViewSelectorsAgreeOnOneTree pins that a branch, a tag on the same
 // commit, a remote-tracking ref, and the commit id itself all serve the same
 // content.
@@ -150,6 +236,12 @@ func TestRefViewSelectorsAgreeOnOneTree(t *testing.T) {
 // the composed reader carries the branch's symbols, not main's.
 func TestRefViewGraphServesTheBranchSymbols(t *testing.T) {
 	stack := newRefStack(t)
+	manager := daemon.NewOverlayManager(time.Hour)
+	stack.srv.SetOverlayManager(manager)
+	require.NoError(t, manager.RegisterWithID(refTestSession, ""))
+	require.NoError(t, manager.Push(refTestSession, daemon.OverlayFile{
+		Path: "repo/edit.go", Content: "package repo\n\nfunc Unsaved() {}\n",
+	}, nil))
 	var (
 		names      map[string]bool
 		candidates int
@@ -189,6 +281,7 @@ func TestRefViewGraphServesTheBranchSymbols(t *testing.T) {
 			t.Errorf("the branch symbol %q is not visible through the view: %v", want, names)
 		}
 	}
+	require.NotContains(t, names, "Unsaved", "editor buffer leaked into the committed graph")
 	if names["Old"] {
 		t.Errorf("the corpus symbol the branch replaced is still visible: %v", names)
 	}
@@ -607,6 +700,7 @@ func TestRefViewBuildingServesTheOlderGenerationAsAFallback(t *testing.T) {
 		t.Errorf("fallback_reason = %q, want it to say %q", view.rider.FallbackReason, progress)
 	}
 	fields := viewRiderFields(view)
+	require.NotContains(t, fields, "immutable_view")
 	if fields["build_phase"] != "queued" || fields["build_place"] != 3 || fields["build_since"] != "2026-01-01T00:00:00Z" {
 		t.Errorf("the rider does not say what the build waits for: %v", fields)
 	}
@@ -683,4 +777,31 @@ func TestRefViewSymbolSourceReadsTheCommittedTree(t *testing.T) {
 	if uri := refResultString(t, obj, "view_uri"); !strings.HasPrefix(uri, graphview.ViewFileScheme+"://") {
 		t.Errorf("view_uri = %q, want a %s:// identity", uri, graphview.ViewFileScheme)
 	}
+}
+
+func TestRefViewExplorationPinsTheResolvedCommit(t *testing.T) {
+	stack := newRefStack(t)
+	const ref = "refs/heads/feature"
+	stack.awaitRefViewReady(t, graphview.SelectorGitRef, ref)
+	var next graphview.Selector
+	res, err := stack.call(t, "explore", refSelector("git_ref", ref), map[string]any{"task": "Find Fresh", "max_bytes": 4096},
+		func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+			next = explicitRequestViewSelector(ctx)
+			return stack.srv.handleExplore(ctx, req)
+		})
+	require.NoError(t, err)
+	text := viewResultText(t, res)
+	require.False(t, res.IsError, text)
+	require.LessOrEqual(t, len(text), 4096)
+	require.Contains(t, text, "resolved_commit="+stack.featureCommit)
+	require.Contains(t, text, `immutable_view={"kind":"commit"`)
+	require.Equal(t, graphview.Selector{Kind: graphview.SelectorCommit, GraphID: stack.graphID, Value: stack.featureCommit}, next)
+
+	// A ref can move between localization and its next ranged read.
+	refGit(t, stack.repo, "update-ref", ref, "HEAD")
+	file, err := stack.readFile(t, refSelector(string(next.Kind), next.Value), "edit.go")
+	require.NoError(t, err)
+	require.False(t, file.IsError, viewResultText(t, file))
+	require.Contains(t, refResultString(t, refResultObject(t, file), "content"), "func New")
+	require.Equal(t, map[string]any{"kind": "commit", "value": stack.featureCommit, "graph_id": stack.graphID}, resultFreshness(t, file)["immutable_view"])
 }

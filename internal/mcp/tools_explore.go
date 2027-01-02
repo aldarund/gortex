@@ -3599,6 +3599,11 @@ func (s *Server) handleExplore(ctx context.Context, req mcp.CallToolRequest) (*m
 		if explicitJSONRequested(req) {
 			return s.exploreTaskJSONResult(ctx, task, targets, budget, maxBytes, parseFields(req.GetString("fields", "")), outlineProvider), nil
 		}
+		// Markdown clients may not surface _meta. Reserve space for the Git
+		// provenance line before fitting the task to its byte budget.
+		if view := requestViewFromContext(ctx); view != nil && view.files != nil {
+			view.textReadResponse = true
+		}
 		emptyText := ""
 		if len(targets) == 0 {
 			emptyText = fmt.Sprintf(

@@ -195,7 +195,11 @@ func formatViewRiderLine(fields map[string]any) string {
 		parts = append(parts, "resolved_ref="+sanitizeSingleLine(v))
 	}
 	if v, ok := fields["resolved_commit"].(string); ok && v != "" {
-		parts = append(parts, "resolved_commit="+sanitizeSingleLine(shortFreshSHA(v)))
+		parts = append(parts, "resolved_commit="+sanitizeSingleLine(v))
+	}
+	if pin, ok := fields["immutable_view"].(graphview.Selector); ok {
+		encoded, _ := json.Marshal(pin)
+		parts = append(parts, "immutable_view="+string(encoded))
 	}
 	if v := freshnessGraphState(fields); v != "" {
 		parts = append(parts, "graph_freshness="+sanitizeSingleLine(v))
@@ -224,9 +228,8 @@ func explicitRequestViewSelector(ctx context.Context) graphview.Selector {
 	if sel.Kind == "" || sel.Kind == graphview.SelectorAuto {
 		return graphview.Selector{}
 	}
-	if sel.Kind == graphview.SelectorCommit && view.rider != nil && strings.HasPrefix(view.rider.ResolvedCommit, sel.Value) {
-		// A continuation names the commit that answered, not its abbreviation.
-		sel.Value = view.rider.ResolvedCommit
+	if pin, ok := view.immutableSelector(); ok {
+		return pin
 	}
 	return sel
 }

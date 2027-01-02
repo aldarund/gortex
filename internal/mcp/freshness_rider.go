@@ -1027,6 +1027,11 @@ func (s *Server) decorateToolFreshnessChecked(ctx context.Context, name string, 
 			return nil, annotateProjectionReadRefusal(projectionReadDecoration, projectionOwnerLive, err)
 		}
 	}
+	// Working-copy receipts and mtimes describe a different snapshot. The
+	// view rider supplies the selected Git tree's own provenance and state.
+	if view := requestViewFromContext(ctx); view != nil && view.files != nil {
+		return s.fitToolFreshnessBudgetForServer(ctx, s.normalizeFacadeFitRequest(req), res), nil
+	}
 	scope, ids, files := freshnessTargets(name, req)
 	var diskFile string
 	if name == "read_file" && res != nil && !res.IsError {

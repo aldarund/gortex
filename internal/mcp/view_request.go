@@ -229,20 +229,18 @@ func (v *requestView) annotations() ([]graphview.CapabilityStatus, []graphview.C
 // corpus — answers this request.
 func (v *requestView) routed() bool { return v != nil && v.reader != nil }
 
-// readsOwnCheckout reports whether this request reads through a working copy
-// of its own rather than through the shared corpus. It is routed() minus the
-// base narrowing: a base selector has a reader, but the bytes behind it are
-// the same canonical checkouts an unrouted request resolved against.
+// readsOwnCheckout reports whether this request reads its own checkout or
+// committed tree rather than the canonical working copy. A narrowed base
+// selector has a reader but still uses the canonical checkout.
 func (v *requestView) readsOwnCheckout() bool {
-	return v != nil && (v.sourceScope != "" || (v.routed() && !v.baseNarrowed))
+	return v != nil && (v.sourceScope != "" || v.files != nil || (v.routed() && !v.baseNarrowed))
 }
 
 // acceptsBufferOverlay reports whether session-local editor buffers may layer
-// over this answer. A grace fallback deliberately returns the stable primary
-// graph only: composing the disappeared checkout's buffers would make the
-// response look inexact while still leaking the unavailable working copy.
+// over this answer. Neither a committed tree nor a grace fallback to the
+// primary graph may include the caller's unsaved working-copy edits.
 func (v *requestView) acceptsBufferOverlay() bool {
-	return v == nil || !v.suppressBufferOverlay
+	return v == nil || (v.files == nil && !v.suppressBufferOverlay)
 }
 
 // close releases the generations the view leased, the base corpus it pinned,
@@ -587,6 +585,8 @@ func liftViewFreshnessArgs(req *mcp.CallToolRequest, view any) error {
 // facade operation/effect registry that dispatch and mutation authorization
 // use, so a spelling alias cannot accidentally widen grace access.
 type requestViewPolicy struct {
+	// Plain file reads can use the resolved tree before its graph publishes.
+	allowRefFile           bool
 	allowGraceBaseFallback bool
 	strictRelations        bool
 	// freshness is what the caller asked about the freshness of the answer:
@@ -1336,7 +1336,7 @@ func (s *Server) selectRequestView(
 	case graphview.SelectorBase:
 		return s.viewForBaseSelector(ctx, selector)
 	case graphview.SelectorGitRef, graphview.SelectorCommit:
-		return s.viewForRefSelector(ctx, selector)
+		return s.viewForRefSelector(ctx, selector, policy)
 	default:
 		return nil, graphview.NewViewError(graphview.CodeCapabilityUnavailable,
 			fmt.Sprintf("a %s selector names a view no builder produces yet", string(selector.Kind)))
@@ -2897,6 +2897,15 @@ func (s *Server) markBaseCorpusChange(view *requestView) {
 	}
 }
 
+// A continuation must not follow a moving ref or re-resolve an abbreviated
+// id. Do not turn a fallback generation into a pin for the requested state.
+func (v *requestView) immutableSelector() (graphview.Selector, bool) {
+	if v == nil || v.files == nil || v.rider == nil || !v.rider.Exact || v.rider.ResolvedCommit == "" {
+		return graphview.Selector{}, false
+	}
+	return graphview.Selector{Kind: graphview.SelectorCommit, GraphID: v.rider.GraphID, Value: v.rider.ResolvedCommit}, true
+}
+
 // viewRiderFields renders the rider as response fields. An empty value is
 // omitted so a request carries exactly what it has something to say about.
 func viewRiderFields(view *requestView) map[string]any {
@@ -2927,6 +2936,13 @@ func viewRiderFields(view *requestView) map[string]any {
 		// the wait did. An exactness claim here would be invented.
 		delete(fields, "actual_view")
 		delete(fields, "exact")
+	}
+	if pin, ok := view.immutableSelector(); ok {
+		fields["immutable_view"] = pin
+	}
+	if view.refFileOnly() {
+		fields["capability_scope"] = "file"
+		appendSourceFreshness(fields, view)
 	}
 	if view.rider.FallbackReason != "" {
 		fields["fallback_reason"] = view.rider.FallbackReason

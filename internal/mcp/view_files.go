@@ -352,6 +352,9 @@ func readViewFile(ctx context.Context, files *refViewFiles, raw string) ([]byte,
 	}
 	content, err := files.read(ctx, rel)
 	if err != nil {
+		if view := requestViewFromContext(ctx); errors.Is(err, source.ErrNotInSource) && view != nil && view.rider != nil && view.rider.ResolvedCommit != "" {
+			return nil, rel, fmt.Errorf("no file %q at commit %s; check the repo-relative path and revision: %w", rel, view.rider.ResolvedCommit, err)
+		}
 		return nil, rel, err
 	}
 	return content, rel, nil

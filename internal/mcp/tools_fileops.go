@@ -1977,6 +1977,7 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 		utf16Decoded      bool
 	)
 
+	refFileOnly := requestViewFromContext(ctx).refFileOnly()
 	grant, granted := s.fileGrant(ctx, req, rawPath)
 	if files := refViewFilesFor(ctx); files != nil {
 		// The view is a committed tree, so there is no file on disk to stat,
@@ -1986,6 +1987,9 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 			return mcp.NewToolResultError(
 				"physical_evidence describes a file on disk, and this request reads a committed tree " +
 					"that is not checked out anywhere"), nil
+		}
+		if refFileOnly && req.GetString("keep", "") != "" {
+			return mcp.NewToolResultError("view_building: keep needs symbols; omit keep for an exact committed file read"), nil
 		}
 		bytes, rel, viewErr := readViewFile(ctx, files, rawPath)
 		if viewErr != nil {
@@ -2149,7 +2153,8 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	var compressionSymbols []*graph.Node
 	var keptSymbols []string
 	var language string
-	if granted || sourceRequestView(ctx) != nil {
+	byteOnly := refFileOnly || sourceRequestView(ctx) != nil
+	if granted || byteOnly {
 		language = s.detectLanguageForContent(absPath, sourceHead)
 	} else {
 		language = s.detectLanguageForPath(ctx, absPath, relPath)
@@ -2192,7 +2197,7 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	// Tool-call observer: credit the recent search for the symbols in
 	// the file the agent is reading.
 	var fileSymbols []*graph.Node
-	if sourceRequestView(ctx) == nil && !compressionPending {
+	if !byteOnly && !compressionPending {
 		afterFreshSymbolAcceptance(ctx, func() { s.creditFileConsumption(ctx, relPath) })
 		// Compression and frecency consume nodes only. Keep the selected
 		// request reader without fetching every symbol's unused adjacency.
@@ -2383,7 +2388,7 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	)
 	baseAltered := servedFromOverlay || isBinary || bodiesElided || salienceTruncated || secretsRedacted || maxCharsTruncated || utf16Decoded || !utf8.Valid(content)
 	if textMode {
-		if sourceRequestView(ctx) == nil {
+		if !byteOnly {
 			precomputedDeps = s.fileDependents(ctx, relPath)
 			if len(precomputedDeps) > 0 {
 				dependentsHeader = fileDependentsNote(precomputedDeps)
@@ -2576,7 +2581,7 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 		})
 	}
 
-	if sourceRequestView(ctx) == nil {
+	if !byteOnly {
 		if textMode {
 			if len(precomputedDeps) > 0 {
 				result["dependents"] = precomputedDeps

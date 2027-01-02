@@ -1362,11 +1362,12 @@ Rules worth knowing before a client builds selectors:
 - **Abbreviated commits.** A commit prefix is matched against object ids only, never against a branch or tag of the same name. A prefix that several commits share is refused with `invalid_view_selector`, listing them. The rider's `resolved_commit` is always the full id; send that to pin later calls.
 - **Multi-repo disambiguation.** A `git_ref` / `commit` selector with no `graph_id` resolves only when the session reaches exactly one repository; reaching several fails with `invalid_view_selector` naming them, so name one with `graph_id`. `workspace` operation `checkouts` with `arguments: {"family": "<repo>"}` lists it (that operation takes `family`, not `repo`).
 - **Scope still applies.** A `base` or `worktree` selector naming a graph or checkout outside the session's workspace is refused with `selector_out_of_scope`, and the scope check runs before the readiness check so a session cannot probe a sibling workspace's build state.
+- **Reading during a build.** After Git resolves the tree, a plain `read.file` can return exact blob content with `graph_freshness: "pending"` and `capability_scope: "file"`. Use a repository-relative path, not a local absolute path. No working-copy fallback, dependents or symbol-based `keep` are available on this path. Graph operations, literal scans and explicit capability requirements still need the graph. Use `require_exact` alone to reject substitutions, not `require_fresh` (working-copy freshness).
 - **Substitution is always labelled.** `exact: false` means the requested view was not served. Every fallback is read-only. Set `require_exact: true` when substitution is unacceptable.
 - **Exact worktree edits are supported through the coordinator-backed write path.** Fallback, inactive ref, and commit views remain read-only and return `view_read_only` for mutation.
 - A view of a committed tree has no working copy, so its files are served out of the object store and a file location is reported as a `gortex-view://<view-fingerprint>/<repo-prefix>/<path>` identity instead of an on-disk path.
 
-The view is resolved before the session's overlay is prepared, so pushed editor buffers layer on top of whatever answers.
+Committed views ignore pushed editor buffers. For working copies, the view is resolved before the session overlay is prepared.
 
 ### Freshness rider
 
@@ -1380,6 +1381,7 @@ Every view-aware response says which view answered, in the same `freshness` bloc
 | `fallback_reason` | why it is not; set exactly when `exact` is false. `source_body_pending` means the selected view returned an incomplete source reply without source bytes. The view identity can stay the same. |
 | `view_fingerprint` | identity of the content that answered — the authority half of every `gortex-view://` URI in the same response |
 | `requested_ref` / `resolved_ref` / `resolved_commit` / `resolved_tree` | the ref or object id the selector named, and what it resolved to when the request was served (`resolved_ref` is empty for a `commit` selector) |
+| `immutable_view` | copy this selector into `view` to reuse an exact Git answer's graph and full commit ID, even if the original ref moves. File continuations pin it automatically. |
 | `build_token` | an in-progress build the caller can poll |
 | `build_phase` | what the build of a ref view does: `warmup` (it waits until the daemon has warmed up), `queued` (it waits for the builds before it) or `running` |
 | `build_place` | its place in line while `queued`, counting the build that runs now; `1` is next. A checkout with newer demand can still go first |

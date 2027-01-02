@@ -318,6 +318,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 				selectCtx := s.withLinkedPendingRead(ctx, &req, legacyName, freshness, capabilities)
 				policy := s.requestViewPolicy(&req, freshness)
 				policy.strictRelations = strictRelationRequest(legacyName, freshness)
+				policy.allowRefFile = legacyName == "read_file" && !capabilities.requireComplete && len(capabilities.required) == 0
 				view, viewErr = s.resolveRequestView(change.from(selectCtx), selector, policy)
 			}
 			if viewErr != nil {

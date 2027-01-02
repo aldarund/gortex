@@ -18,9 +18,31 @@ import (
 	"github.com/zzet/gortex/internal/indexer/source"
 )
 
+var refLiteralCapabilities = []graphview.CapabilityID{graphview.CapSyntaxGraph, graphview.CapSourceSnapshot}
+
+func (v *requestView) exactGitTree() bool {
+	return v != nil && v.files.available() && v.rider != nil && v.rider.Exact &&
+		v.rider.ResolvedCommit != "" && v.rider.ResolvedTree == v.files.treeOID
+}
+
+// Bounded literal scans are not an indexed search.text capability. Describe
+// the operation separately so callers can discover it before trying a search.
+func (v *requestView) appendGitOperations(fields map[string]any) {
+	if !v.exactGitTree() {
+		return
+	}
+	ops := map[string]string{"read.file": "available", "search.text": "unavailable"}
+	if v.sourceGraphPending {
+		ops["search.text"] = graphview.CodeViewBuilding
+	} else if v.completeness().Evaluate(refLiteralCapabilities, nil) == nil {
+		ops["search.text"] = "bounded_literal"
+	}
+	fields["git_operations"] = ops
+}
+
 // Read only blobs from the selected tree because no working copy holds this ref.
 func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, view *requestView, query string, limit, requestedLimit int, resolved ResolvedScope, paths []string, usage sourceTextUsage) (*mcp.CallToolResult, error) {
-	if err := view.completeness().Evaluate([]graphview.CapabilityID{graphview.CapSyntaxGraph, graphview.CapSourceSnapshot}, nil); err != nil {
+	if err := view.completeness().Evaluate(refLiteralCapabilities, nil); err != nil {
 		return mcp.NewToolResultError("search_text: " + err.Error()), nil
 	}
 	files := view.files

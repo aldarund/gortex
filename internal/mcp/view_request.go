@@ -2949,6 +2949,7 @@ func viewRiderFields(view *requestView) map[string]any {
 			fields[name] = value
 		}
 	}
+	view.appendGitOperations(fields)
 	if view.rider.BuildPlace > 0 {
 		fields["build_place"] = view.rider.BuildPlace
 	}

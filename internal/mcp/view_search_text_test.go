@@ -5,24 +5,49 @@ package mcp
 import (
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 )
 
 // A commit selector must never search the canonical checkout.
-func TestSearchTextRefusesACommitSelector(t *testing.T) {
+func TestSearchTextScansOnlyTheSelectedCommit(t *testing.T) {
 	stack := newRefStack(t)
 	stack.awaitRefViewReady(t, graphview.SelectorCommit, stack.featureCommit)
 
-	res, err := stack.call(t, "search_text", refSelector("commit", stack.featureCommit),
-		map[string]any{"query": "func Keeper"}, stack.srv.handleSearchText)
-	if err != nil {
-		t.Fatalf("search through the ref view: %v", err)
+	stack.dirty(t, "edit.go", "package repo\nfunc Dirty() {}\n")
+	for _, sel := range []map[string]any{
+		refSelector("commit", stack.featureCommit),
+		refSelector("git_commit", stack.featureCommit[:8]),
+	} {
+		res, err := stack.call(t, "search_text", sel, map[string]any{"query": "func ", "path": "edit.go", "limit": 1}, stack.srv.handleSearchText)
+		require.NoError(t, err)
+		require.False(t, res.IsError, viewResultText(t, res))
+		require.Equal(t, []string{"repo/edit.go"}, searchTextMatchPaths(t, res))
+		require.Contains(t, viewResultText(t, res), "func New")
+		require.NotContains(t, viewResultText(t, res), "Dirty")
+		obj := refResultObject(t, res)
+		require.Equal(t, true, obj["incomplete"])
+		require.Equal(t, false, obj["count_is_exact"])
+		rider := resultFreshness(t, res)
+		require.Equal(t, true, rider["exact"])
+		require.Equal(t, map[string]any{"read.file": "available", "search.text": "bounded_literal"}, rider["git_operations"])
+		require.Equal(t, stack.featureCommit, rider["resolved_commit"])
+		require.Equal(t, stack.featureTree, rider["resolved_tree"])
+		require.NotContains(t, rider, "resolved_ref")
 	}
-	assertNamesTextCapability(t, res)
+	for _, args := range []map[string]any{
+		{"query": "func Keeper", "regexp": true},
+		{"query": "func Keeper", requireCompleteArgName: true},
+		{"query": "func Keeper", requiredCapabilitiesArgName: "search.text"},
+	} {
+		res, err := stack.call(t, "search_text", refSelector("commit", stack.featureCommit), args, stack.srv.handleSearchText)
+		require.NoError(t, err)
+		assertNamesTextCapability(t, res)
+	}
 
-	// The control: the canonical checkout really does hold the query, so the
-	// refusal above is a refusal to answer and not an empty corpus.
+	// The canonical checkout really does hold the query.
 	plain, err := stack.call(t, "search_text", nil,
 		map[string]any{"query": "func Keeper"}, stack.srv.handleSearchText)
 	if err != nil {

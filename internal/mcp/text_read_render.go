@@ -209,6 +209,9 @@ func formatViewRiderLine(fields map[string]any) string {
 	if v, ok := fields["base_changed"].(bool); ok && v {
 		parts = append(parts, "base_changed=true")
 	}
+	if ops, ok := fields["git_operations"].(map[string]string); ok {
+		parts = append(parts, "read.file="+ops["read.file"], "search.text="+ops["search.text"])
+	}
 	if len(parts) == 0 {
 		return ""
 	}

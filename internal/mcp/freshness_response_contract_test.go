@@ -60,6 +60,17 @@ func TestFreshnessResponseContractNormalizesFileReadPaths(t *testing.T) {
 	}
 }
 
+func TestFreshnessResponseContractFailedFileGraphIsNotAFailedRead(t *testing.T) {
+	s, root := newRelationFixture(t)
+	path := filepath.Join(root, "target.go")
+	s.SetWatcher(&watchedTierFixture{paths: map[string]indexer.MutationTierState{path: {Generation: 1, AckAt: time.Now(), Failed: true}}})
+	res, err := s.wrapToolHandler(s.handleReadFile)(t.Context(), makeReq("read_file", map[string]any{"path": "target.go", "format": "text"}))
+	require.NoError(t, err)
+	require.False(t, res.IsError, resultText(res))
+	require.Contains(t, resultText(res), "file: exact; graph: failed")
+	require.NotContains(t, resultText(res), "file: failed")
+}
+
 func TestFreshnessResponseContractTruncatedReadIsNotExact(t *testing.T) {
 	s, root := newRelationFixture(t)
 	path := filepath.Join(root, "target.go")

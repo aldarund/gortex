@@ -647,6 +647,9 @@ func freshnessLineText(fields map[string]any) string {
 	if count == nil {
 		count = 1
 	}
+	if scope == "file" && state == "failed" && fields["content_freshness"] == "exact" {
+		return fmt.Sprintf("file: exact; graph: failed (%v files)", count)
+	}
 	return fmt.Sprintf("%s: %s (%v files)", scope, state, count)
 }
 

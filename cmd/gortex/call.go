@@ -80,6 +80,14 @@ analyze, explore, review, and ask.
 Discover compact operations with:
   gortex call capabilities --arg domain=read --arg operation=source --arg detail=schema
 
+Read a committed tree (replace <sha> with a full or unique 7+ digit lowercase hex ID):
+  gortex call read --format text --json '{"operation":"file","target":{"file":"src/lib.rs"},"options":{"offset":10,"limit":20},"view":{"kind":"git_commit","value":"<sha>"}}'
+  gortex call search --json '{"operation":"text","query":"needle","view":{"kind":"git_ref","value":"refs/heads/main"},"require_exact":true}'
+Use repo-relative paths; offset is a 1-based line and limit is a line count.
+A full ref is resolved on each call. If several repos are in scope, add graph_id
+to view; find it with:
+  gortex repos families --format json
+
 Requires a running daemon that tracks the repo (except for --dry).`,
 	Args:         cobra.ExactArgs(1),
 	SilenceUsage: true, // a tool/daemon error should read cleanly, not dump usage

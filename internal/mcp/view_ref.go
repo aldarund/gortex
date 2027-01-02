@@ -44,7 +44,7 @@ func (s *Server) viewForRefSelector(ctx context.Context, selector graphview.Sele
 			fmt.Sprintf("read graph %q", graphID), err)
 	case !found:
 		return nil, graphview.NewViewError(graphview.CodeInvalidViewSelector,
-			fmt.Sprintf("graph %q is not registered", graphID))
+			fmt.Sprintf(`graph %q is not registered; omit graph_id for a single repository or look it up with workspace(operation:"checkouts", arguments:{family:"<repo>"})`, graphID))
 	}
 	// The scope ceiling is checked before the state, the order the base
 	// selector holds to: a session outside the workspace must not be able to

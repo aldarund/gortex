@@ -1334,11 +1334,14 @@ A **view** is what one request reads through. The session CWD automatically sele
 
 ### The `view` selector
 
-`view` is request context, not a tool parameter: the server reads it off the arguments and strips it before parameter reconciliation and before any handler runs, so every tool honours it and no tool schema declares it.
+`view` is request context, not a tool parameter: the server reads it off the arguments and strips it before parameter reconciliation and before any handler runs, so every tool honours it. `capabilities(domain:"read",operation:"file",detail:"full_schema")` shows per-kind constraints.
 
 ```jsonc
 // Search the index as it stands on another branch.
 {"name":"search_symbols","arguments":{"query":"Login","view":{"kind":"git_ref","value":"refs/heads/release-2","graph_id":"graph-1f0c…"}}}
+
+// Pin a revision for a ranged source read (lines 10–29, 1-based).
+{"name":"read","arguments":{"operation":"file","target":{"file":"internal/auth/login.go"},"options":{"offset":10,"limit":20},"view":{"kind":"git_commit","value":"<sha>"}}}
 
 // Read a file through one registered worktree.
 {"name":"read_file","arguments":{"path":"internal/auth/login.go","view":{"kind":"worktree","checkout_id":"018f…"}}}
@@ -1352,7 +1355,7 @@ Graph and checkout ids are opaque; `list_checkouts` (CLI: `gortex repos families
 | `base` | `graph_id` | one persisted base graph by id |
 | `worktree` | `checkout_id` or absolute root `path` | one registered checkout's automatic route, including its working-tree edits |
 | `git_ref` | `value` | the commit a **full** ref points at — under `refs/heads/`, `refs/tags/`, or `refs/remotes/` |
-| `commit` | `value` | one commit by object id — lowercase hex, full (40 characters for SHA-1, 64 for SHA-256) or a prefix of at least 7 that names one commit. `git_commit` is accepted as another spelling of this kind |
+| `commit` (alias `git_commit`) | `value` | one commit by object id — lowercase hex, full (40 characters for SHA-1, 64 for SHA-256) or a prefix of at least 7 that names one commit. A valid hex ID passed as `git_ref` is normalized to this kind, not resolved as a branch. |
 
 `git_ref` and `commit` also take an optional `graph_id`. `kind`, `graph_id`, `checkout_id`, `path` and `value` are the only selector fields, and each must be a string. `require_exact`, `require_fresh`, `wait_deadline` and `freshness_scope` are also accepted inside `view`; they mean the same there as at the top level, and a value that disagrees with one sent elsewhere is refused with `selector_conflict`. A `worktree` selector accepts exactly one of `checkout_id` and `path`.
 

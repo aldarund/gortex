@@ -31,6 +31,7 @@ func TestViewSelectorSchemaMatchesRuntimeShapes(t *testing.T) {
 		"worktree":      {"kind": "worktree", "checkout_id": "checkout-1"},
 		"worktree_path": {"kind": "worktree", "path": worktreePath},
 		"git_ref":       {"kind": "git_ref", "graph_id": "graph-1", "value": "refs/heads/main"},
+		"git_commit":    {"kind": "git_commit", "value": "abcdef0"},
 		"commit":        {"kind": "commit", "value": "0123456789012345678901234567890123456789"},
 	}
 	for name, value := range valid {
@@ -155,6 +156,8 @@ func TestCapabilityViewSchemaDetail(t *testing.T) {
 	require.NotEqual(t, compact["schema_hash"], full["schema_hash"])
 	for _, capability := range []map[string]any{compact, full} {
 		schema := capability["input_schema"].(map[string]any)
+		selector := requirePublishedViewSelector(t, schema["properties"].(map[string]any))
+		require.NoError(t, validateFacadeSchema(selector, map[string]any{"kind": "git_commit", "value": "abcdef0"}, "$.view"))
 		raw, err := json.Marshal(schema)
 		require.NoError(t, err)
 		require.Equal(t, fmt.Sprintf("%x", sha256.Sum256(raw)), capability["schema_hash"])

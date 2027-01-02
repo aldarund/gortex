@@ -125,6 +125,8 @@ func TestRefViewSelectorsAgreeOnOneTree(t *testing.T) {
 		{"tag", refSelector("git_ref", "refs/tags/v1"), "refs/tags/v1"},
 		{"remote branch", refSelector("git_ref", "refs/remotes/origin/feature"), "refs/remotes/origin/feature"},
 		{"commit", refSelector("commit", stack.featureCommit), ""},
+		{"commit under git_ref", refSelector("git_ref", stack.featureCommit), ""},
+		{"prefix under git_ref", refSelector("git_ref", stack.featureCommit[:8]), ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			res, err := stack.readFile(t, tc.selector, "repo/edit.go")
@@ -232,6 +234,8 @@ func TestRefViewResolutionFailuresSurfaceVerbatim(t *testing.T) {
 	}{
 		{"absent branch", refSelector("git_ref", "refs/heads/never"), graphview.CodeRefNotAvailableLocally},
 		{"absent commit", refSelector("commit", strings.Repeat("a", 40)), graphview.CodeRefNotAvailableLocally},
+		{"absent commit under git_ref", refSelector("git_ref", strings.Repeat("a", 40)), graphview.CodeRefNotAvailableLocally},
+		{"tree under git_ref", refSelector("git_ref", treeOID), graphview.CodeRefNotCommit},
 		{"tag on a tree", refSelector("git_ref", "refs/tags/treeish"), graphview.CodeRefNotCommit},
 		{"commit id naming a tree", refSelector("commit", treeOID), graphview.CodeRefNotCommit},
 	} {

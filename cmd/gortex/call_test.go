@@ -402,6 +402,9 @@ func TestCall_AllCompactNamesUseFacadeRelay(t *testing.T) {
 func TestCall_HelpUsesOneClientNeutralShellContract(t *testing.T) {
 	help := strings.ToLower(callCmd.Long)
 	require.Contains(t, help, "gortex call capabilities")
+	for _, hint := range []string{`"kind":"git_commit"`, `"kind":"git_ref"`, `"offset":10,"limit":20`, "graph_id", "gortex repos families --format json"} {
+		require.Contains(t, help, hint)
+	}
 	require.NotContains(t, help, "facade-v1")
 	for _, client := range []string{"codex", "claude", "cursor", "vscode"} {
 		require.NotContains(t, help, client)

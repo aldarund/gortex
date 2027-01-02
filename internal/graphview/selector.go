@@ -24,9 +24,9 @@ const (
 	SelectorCommit SelectorKind = "commit"
 )
 
-// selectorGitCommit is accepted as a spelling of SelectorCommit, because the
+// SelectorGitCommit is accepted as a spelling of SelectorCommit, because the
 // sibling kind is git_ref. A parsed Selector always carries SelectorCommit.
-const selectorGitCommit SelectorKind = "git_commit"
+const SelectorGitCommit SelectorKind = "git_commit"
 
 // MinCommitAbbrev is the shortest commit id prefix a selector may name. It is
 // the shortest abbreviation git itself prints by default.
@@ -64,7 +64,8 @@ func ParseSelector(kind, graphID, checkoutID, value string) (Selector, error) {
 //     against ambient state, and a pinned view may not depend on ambient state.
 //     graphID is optional and names the graph whose corpus the ref composes
 //     over; omitting it leaves the choice to the server, which has to be able
-//     to make it unambiguously.
+//     to make it unambiguously. A valid hex commit id in place of a full
+//     ref is treated as a commit selector, never as a short branch name.
 //   - commit   — requires value: a lowercase hex object id, either full, 40
 //     (SHA-1) or 64 (SHA-256) characters, or a prefix of at least
 //     MinCommitAbbrev. The server expands a prefix against the repository's
@@ -81,7 +82,9 @@ func ParseSelectorWithPath(kind, graphID, checkoutID, value, path string) (Selec
 	if k == "" {
 		k = SelectorAuto
 	}
-	if k == selectorGitCommit {
+	// Full refs always start with refs/, so an object id cannot shadow one.
+	// Normalize before validation and routing, including for abbreviated ids.
+	if k == SelectorGitCommit || (k == SelectorGitRef && !strings.HasPrefix(value, "refs/") && validateCommitOID(value) == nil) {
 		k = SelectorCommit
 	}
 	s := Selector{Kind: k, GraphID: graphID, CheckoutID: checkoutID, Path: path, Value: value}
@@ -127,7 +130,7 @@ func ParseSelectorWithPath(kind, graphID, checkoutID, value, path string) (Selec
 		}
 	default:
 		return Selector{}, NewViewError(CodeInvalidViewSelector, fmt.Sprintf(
-			"unknown selector kind %q; use auto, base, worktree, git_ref, or commit", string(k)))
+			"unknown selector kind %q; use auto, base, worktree, git_ref, or commit (alias git_commit)", string(k)))
 	}
 	return s, nil
 }
@@ -203,7 +206,7 @@ func validateFullRefName(ref string) error {
 	}
 	if ns == "" {
 		return NewViewError(CodeInvalidViewSelector,
-			fmt.Sprintf("ref %q must be a full ref name under refs/heads/, refs/tags/, or refs/remotes/", ref))
+			fmt.Sprintf("ref %q must be a full ref name under refs/heads/, refs/tags/, or refs/remotes/; for a commit use view:{kind:\"git_commit\",value:\"<sha>\"}", ref))
 	}
 	if strings.TrimPrefix(ref, ns) == "" {
 		return NewViewError(CodeInvalidViewSelector, fmt.Sprintf("ref %q names no ref inside %s", ref, ns))

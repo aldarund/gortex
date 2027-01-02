@@ -33,6 +33,10 @@ func TestParseSelectorAccepts(t *testing.T) {
 		{"mixed hex commit", "commit", "", "", "0123456789abcdef0123456789abcdef01234567", Selector{Kind: SelectorCommit, Value: "0123456789abcdef0123456789abcdef01234567"}},
 		{"branch in a named graph", "git_ref", "graph-1", "", "refs/heads/main", Selector{Kind: SelectorGitRef, GraphID: "graph-1", Value: "refs/heads/main"}},
 		{"abbreviated commit", "commit", "", "", "0123456", Selector{Kind: SelectorCommit, Value: "0123456"}},
+		{"sha in ref", "git_ref", "graph-1", "", strings.Repeat("a", 40), Selector{Kind: SelectorCommit, GraphID: "graph-1", Value: strings.Repeat("a", 40)}},
+		{"sha256 in ref", "git_ref", "", "", strings.Repeat("b", 64), Selector{Kind: SelectorCommit, Value: strings.Repeat("b", 64)}},
+		{"prefix in ref", "git_ref", "", "", "abcdef0", Selector{Kind: SelectorCommit, Value: "abcdef0"}},
+		{"hex branch", "git_ref", "", "", "refs/heads/abcdef0", Selector{Kind: SelectorGitRef, Value: "refs/heads/abcdef0"}},
 		{"git_commit spelling", "git_commit", "", "", strings.Repeat("a", 40), Selector{Kind: SelectorCommit, Value: strings.Repeat("a", 40)}},
 		{"commit in a named graph", "commit", "graph-1", "", strings.Repeat("a", 40), Selector{Kind: SelectorCommit, GraphID: "graph-1", Value: strings.Repeat("a", 40)}},
 	}
@@ -73,6 +77,9 @@ func TestParseSelectorRejects(t *testing.T) {
 		{"commit with a checkout id", "commit", "", "wt-1", oid, CodeSelectorConflict},
 
 		{"empty ref", "git_ref", "", "", "", CodeInvalidViewSelector},
+		{"too short for commit", "git_ref", "", "", "abcdef", CodeInvalidViewSelector},
+		{"commit expression", "git_ref", "", "", "abcdef0~1", CodeInvalidViewSelector},
+		{"id with unused checkout", "git_ref", "", "wt-1", "abcdef0", CodeSelectorConflict},
 		{"short branch name", "git_ref", "", "", "main", CodeInvalidViewSelector},
 		{"HEAD", "git_ref", "", "", "HEAD", CodeInvalidViewSelector},
 		{"FETCH_HEAD", "git_ref", "", "", "FETCH_HEAD", CodeInvalidViewSelector},

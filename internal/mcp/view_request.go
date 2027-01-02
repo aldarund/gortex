@@ -424,7 +424,7 @@ func viewSelectorSchemaFor(spec facadeOperationSpec, full bool) map[string]any {
 			properties[name] = map[string]any{"type": "string"}
 		}
 		properties["kind"].(map[string]any)["enum"] = []graphview.SelectorKind{
-			graphview.SelectorAuto, graphview.SelectorBase, graphview.SelectorWorktree, graphview.SelectorGitRef, graphview.SelectorCommit,
+			graphview.SelectorAuto, graphview.SelectorBase, graphview.SelectorWorktree, graphview.SelectorGitRef, graphview.SelectorCommit, graphview.SelectorGitCommit,
 		}
 		schema := object(properties)
 		schema["description"] = `Default auto. Kind rules: capabilities(domain,operation,detail:"full_schema").`
@@ -468,10 +468,10 @@ func viewSelectorSchemaFor(spec facadeOperationSpec, full bool) map[string]any {
 			object(map[string]any{
 				"kind":     kind(string(graphview.SelectorGitRef)),
 				"graph_id": text("Optional dedicated graph identifier."),
-				"value":    text("Full ref name, for example refs/heads/main."),
+				"value":    text("Full ref name, e.g. refs/heads/main. A hex commit ID selects git_commit."),
 			}, "kind", "value"),
 			object(map[string]any{
-				"kind":     kind(string(graphview.SelectorCommit)),
+				"kind":     map[string]any{"type": "string", "enum": []string{string(graphview.SelectorCommit), string(graphview.SelectorGitCommit)}},
 				"graph_id": text("Optional dedicated graph identifier."),
 				"value":    text("Lowercase Git commit id: full, or an unambiguous prefix of at least 7 digits."),
 			}, "kind", "value"),
@@ -525,7 +525,7 @@ func takeViewSelector(req *mcp.CallToolRequest) (graphview.Selector, error) {
 	obj, ok := raw.(map[string]any)
 	if !ok {
 		return graphview.Selector{}, graphview.NewViewError(graphview.CodeInvalidViewSelector,
-			"the view argument must be an object naming a kind")
+			`the view argument must be an object naming a kind, e.g. {"kind":"git_commit","value":"<sha>"} or {"kind":"git_ref","value":"refs/heads/main"}`)
 	}
 	fields := make(map[string]string, len(obj))
 	for name, value := range obj {

@@ -499,6 +499,19 @@ The generic relay: invoke any tool the daemon's MCP surface registers, even one 
 | `--quiet` | suppress the mutating-tool stderr note |
 | `--legacy` | use the historical handler contract for a name shared by the compact and legacy surfaces (`analyze`, `explore`, `review`, `ask`) |
 
+#### Review one Git commit
+
+Use a local commit ID (full or an unambiguous lowercase prefix of at least seven digits) and repository-relative paths. `--format text` prints multiline source. `offset` starts at line 1 and `limit` counts lines.
+
+```bash
+sha=$(git rev-parse HEAD)
+gortex call read --format text --arg operation=file --arg 'target={"file":"src/lib.rs"}' --arg 'options={"offset":10,"limit":20}' --arg "view={\"kind\":\"git_commit\",\"value\":\"$sha\"}"
+gortex call search --json '{"operation":"text","query":"needle","view":{"kind":"git_ref","value":"refs/heads/main"},"require_exact":true}'
+gortex repos families --format json
+```
+
+A full ref is resolved on each request. To stay on the same commit, use the JSON response's `freshness.resolved_commit` as the value of a `git_commit` selector. If several repositories are in scope, add `graph_id` from the last command to `view`. These views are read-only.
+
 ### Compact-surface mirror for Bash-only harnesses
 
 Use this path only when a coding harness exposes Bash but does not
